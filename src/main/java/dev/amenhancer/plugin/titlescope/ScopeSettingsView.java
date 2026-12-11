@@ -178,6 +178,17 @@ final class ScopeSettingsView {
                 summaryColor,
                 checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeLibrarySongs(checked))
         );
+        addDivider(uiContext, albumCard, dividerColor);
+        addSwitchRow(
+                uiContext,
+                albumCard,
+                "支持搜索修正后的资料库名称",
+                "在搜索页“资料库”与资料库筛选中输入修正后的歌名、艺人名或专辑名时，自动反查本地曲库并合并结果",
+                configRef.get().optimizeLibrarySearch,
+                titleColor,
+                summaryColor,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeLibrarySearch(checked))
+        );
         contentColumn.addView(albumCard);
 
         // Footer info
@@ -194,10 +205,13 @@ final class ScopeSettingsView {
                         + "（语言:" + hooks.getLangHookCount()
                         + " · 缓存/艺人:" + hooks.getCacheHookCount()
                         + " · 专辑:" + hooks.getAlbumHookCount()
-                        + " · 资料库:" + hooks.getLibraryHookCount() + "）\n"
+                        + " · 资料库:" + hooks.getLibraryHookCount()
+                        + " · 搜索:" + hooks.getSearchHookCount() + "）\n"
                         + "本次运行统计：拦截非白名单 " + hooks.getBlockedCount()
                         + " 次 · 专辑触发 " + hooks.getAlbumTriggerCount()
-                        + " 次 · 资料库刷新 " + hooks.getLibraryTriggerCount() + " 次"
+                        + " 次 · 资料库刷新 " + hooks.getLibraryTriggerCount()
+                        + " 次 · 搜索索引 " + hooks.getSearchIndexSize()
+                        + " 条 · 搜索关联命中 " + hooks.getSearchHitCount() + " 次"
         );
         contentColumn.addView(footer);
 

@@ -75,6 +75,20 @@ final class TitleScopeHooks {
             "io.github.proify.lyricon.amprovider.xposed.InAppLibraryEntityKind";
     private static final String CLS_LOCALIZED_ENTITY_TYPE =
             "io.github.proify.lyricon.amprovider.xposed.AppleInternalCatalogResolver$LocalizedEntityType";
+    private static final String CLS_ACCOUNT_METADATA =
+            "io.github.proify.lyricon.amprovider.xposed.AccountMetadata";
+    private static final String CLS_ATTR_SNAPSHOTS =
+            "io.github.proify.lyricon.amprovider.xposed.AppleMediaApiAttributeSnapshots";
+    private static final String CLS_SV_MEDIA_LIBRARY_NATIVE =
+            "com.apple.android.medialibrary.javanative.medialibrary.library.SVMediaLibrary$SVMediaLibraryNative";
+    private static final String CLS_SV_QUERY_RESULTS_VECTOR =
+            "com.apple.android.medialibrary.javanative.medialibrary.svqueryresults.SVQueryResultsNativeVector";
+    private static final String CLS_SEARCH_SESSION_COMPANION =
+            "com.apple.android.music.mediaapi.repository.MediaApiSearchSessionImpl$Companion";
+    private static final String CLS_SEARCH_RESULTS_RESPONSE =
+            "com.apple.android.music.mediaapi.models.internals.SearchResultsResponse";
+    private static final String CLS_SEARCH_SECTION_RESULT =
+            "com.apple.android.music.mediaapi.models.internals.SearchResultsResponse$SearchSectionResultResponse";
 
     // Apple Music host classes (7.1.0-1629 collection2 + MediaApi models + LibraryDetailsPageFragment)
     private static final String CLS_COLLECTION2_BASE_VM =
@@ -121,10 +135,14 @@ final class TitleScopeHooks {
     private static final int MAX_LIBRARY_SCHEDULE_ATTEMPTS = 2;
     private static final long LIBRARY_VISIBLE_KEEPALIVE_MS = 1_200L;
     private static final int MAX_WESTERN_ALBUM_TRACK_IDS = 512;
+    private static final int MAX_EXTRA_SEARCH_TERMS = 6;
+    private static final int MAX_PENDING_EXTRA_SEARCHES = 6;
+    private static final long PENDING_EXTRA_SEARCH_TTL_MS = 5_000L;
     private static final Field[] EMPTY_FIELDS = new Field[0];
 
     private final PluginContext context;
     private final AtomicReference<ScopeConfig> configRef;
+    private final LibrarySearchIndex searchIndex;
     private final List<PluginRegistration> registrations = new ArrayList<>();
     private final Handler fallbackMainHandler = new Handler(Looper.getMainLooper());
 
@@ -140,6 +158,8 @@ final class TitleScopeHooks {
     private Method vmGetDataMethod;
     private Method mediaEntityGetIdMethod;
     private Method mediaEntityCatalogIdMethod;
+    private Method mediaEntityGetTypeMethod;
+    private Method mediaEntityGetPersistentIdMethod;
     private Method mediaEntityGetRelationshipsMethod;
     private Method mediaEntityGetAttributesMethod;
     private Method relationshipGetEntitiesMethod;
@@ -148,6 +168,7 @@ final class TitleScopeHooks {
     private Method attributesSetNameMethod;
     private Method attributesGetArtistNameMethod;
     private Method attributesSetArtistNameMethod;
+    private Method attributesGetAlbumNameMethod;
     private Method attributesSetAlbumNameMethod;
     private Method attributesGetIsrcMethod;
     private Method attributesGetGenreNamesMethod;
@@ -165,6 +186,9 @@ final class TitleScopeHooks {
     private Class<?> modelAlbumCls;
     private Class<?> modelArtistItemCls;
     private Class<?> modelMusicVideoCls;
+    private Method itemGetTitleMethod;
+    private Method itemGetArtistNameMethod;
+    private Method itemGetCollectionNameMethod;
     private Method itemGetSubscriptionStoreIdMethod;
     private Method itemGetIdMethod;
     private Method itemGetAssetAdamIdMethod;
@@ -211,22 +235,54 @@ final class TitleScopeHooks {
     private final Map<String, WeakReference<LibraryDetailsSession>> librarySessionByMediaId =
             new ConcurrentHashMap<>();
 
+    // Apple Music 7.1.0 library search reverse-lookup handles & state
+    private volatile Method svSearchForPatternMethod;
+    private volatile Method svVectorSizeMethod;
+    private volatile Method svVectorClearMethod;
+    private volatile Method svVectorDeallocateMethod;
+    private volatile Method searchTransformMethod;
+    private volatile Field searchHolderPatternField;
+    private volatile Field searchHolderVectorField;
+    private volatile Method sectionGetDataMethod;
+    private volatile Method sectionSetDataMethod;
+    private volatile java.lang.reflect.Constructor<?> sectionDefaultCtor;
+    private volatile SectionAccessor[] searchSectionAccessors;
+    private final ThreadLocal<Boolean> inExtraLibrarySearch = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> inExtraTransform = new ThreadLocal<>();
+    private final Object pendingSearchLock = new Object();
+    private final Map<IdentityKey, PendingExtraSearch> pendingExtraSearches = new LinkedHashMap<>();
+
     // Diagnostics counters
     private volatile int langHookCount = 0;
     private volatile int cacheHookCount = 0;
     private volatile int albumHookCount = 0;
     private volatile int libraryHookCount = 0;
+    private volatile int searchHookCount = 0;
     private final AtomicLong blockedCount = new AtomicLong(0L);
     private final AtomicLong albumTriggerCount = new AtomicLong(0L);
     private final AtomicLong libraryTriggerCount = new AtomicLong(0L);
+    private final AtomicLong searchHitCount = new AtomicLong(0L);
 
     TitleScopeHooks(PluginContext context, AtomicReference<ScopeConfig> configRef) {
         this.context = context;
         this.configRef = configRef;
+        this.searchIndex = new LibrarySearchIndex(context.getDataDirectory());
     }
 
     int getInstalledHookCount() {
-        return langHookCount + cacheHookCount + albumHookCount + libraryHookCount;
+        return langHookCount + cacheHookCount + albumHookCount + libraryHookCount + searchHookCount;
+    }
+
+    int getSearchHookCount() {
+        return searchHookCount;
+    }
+
+    int getSearchIndexSize() {
+        return searchIndex.size();
+    }
+
+    long getSearchHitCount() {
+        return searchHitCount.get();
     }
 
     int getLangHookCount() {
@@ -285,18 +341,21 @@ final class TitleScopeHooks {
         ClassLoader amppLoader = AmppPlugin.class.getClassLoader();
         ClassLoader hostLoader = context.getHostClassLoader();
 
+        searchIndex.loadAsync();
         initPreCachedHandles(amppLoader, hostLoader);
         installScopePolicyHooks(amppLoader);
         installSelfClosingBridgeCapture(amppLoader);
         installCollection2AlbumHooks(amppLoader, hostLoader);
         installLibraryDetailsHooks(hostLoader);
+        installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.7 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.8 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
                         + ", lib=" + libraryHookCount
+                        + ", search=" + searchHookCount
                         + ", vdbGet=" + (vdbGetBindingMethod != null)
                         + ", vdbInv=" + (vdbInvalidateAllMethod != null)
                         + ", vdbExec=" + (vdbExecutePendingMethod != null)
@@ -329,6 +388,8 @@ final class TitleScopeHooks {
         collection2SessionByMediaId.clear();
         westernAlbumTrackIds.clear();
         bindingCandidateFieldsCache.clear();
+        releaseAllPendingSearches();
+        searchIndex.close();
         bridgeHandles = null;
         bridgeCaptured = false;
     }
@@ -374,6 +435,8 @@ final class TitleScopeHooks {
         if (entityCls != null) {
             mediaEntityGetIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "getId", 0);
             mediaEntityCatalogIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "catalogId", 0);
+            mediaEntityGetTypeMethod = AmppReflect.findMethodInHierarchy(entityCls, "getType", 0);
+            mediaEntityGetPersistentIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "getPersistentId", 0);
             mediaEntityGetRelationshipsMethod = AmppReflect.findMethodInHierarchy(entityCls, "getRelationships", 0);
             mediaEntityGetAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getAttributes", 0);
         }
@@ -390,6 +453,7 @@ final class TitleScopeHooks {
             attributesSetNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setName", 1);
             attributesGetArtistNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "getArtistName", 0);
             attributesSetArtistNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setArtistName", 1);
+            attributesGetAlbumNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "getAlbumName", 0);
             attributesSetAlbumNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setAlbumName", 1);
             attributesGetIsrcMethod = AmppReflect.findMethodInHierarchy(attrCls, "getIsrc", 0);
             attributesGetGenreNamesMethod = AmppReflect.findMethodInHierarchy(attrCls, "getGenreNames", 0);
@@ -422,6 +486,8 @@ final class TitleScopeHooks {
             itemSetCollectionNameMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "setCollectionName", 1);
         }
         if (baseContentItemCls != null) {
+            itemGetTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getTitle", 0);
+            itemGetArtistNameMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getArtistName", 0);
             itemGetIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getId", 0);
             itemGetAssetAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getAssetAdamId", 0);
             itemGetReportingAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getReportingAdamId", 0);
@@ -430,6 +496,9 @@ final class TitleScopeHooks {
             itemSetArtistNameMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setArtistName", 1);
             itemSetSubTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setSubTitle", 1);
             itemNotifyChangeMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "notifyChange", 0);
+        }
+        if (basePlaybackItemCls != null) {
+            itemGetCollectionNameMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "getCollectionName", 0);
         }
         if (itemSetSubTitleMethod == null && collectionItemViewCls != null) {
             itemSetSubTitleMethod = AmppReflect.findMethodInHierarchy(collectionItemViewCls, "setSubTitle", 1);
@@ -1032,16 +1101,20 @@ final class TitleScopeHooks {
         ScopeConfig cfg = configRef.get();
         String albumMediaId = resolveEntityMediaId(handles, albumEntity);
         Object albumAttrs = invokeSafe(mediaEntityGetAttributesMethod, albumEntity);
-        Object rawAlbumNameObj = albumAttrs != null ? invokeSafe(attributesGetNameMethod, albumAttrs) : null;
-        String albumName = rawAlbumNameObj instanceof String ? (String) rawAlbumNameObj : null;
-        Object rawAlbumArtistObj = albumAttrs != null ? invokeSafe(attributesGetArtistNameMethod, albumAttrs) : null;
-        String albumArtist = rawAlbumArtistObj instanceof String ? (String) rawAlbumArtistObj : null;
+        String[] albumSnap = handles.attributeSnapshot(albumAttrs);
+        String albumName = albumSnap != null && !isBlank(albumSnap[0])
+                ? albumSnap[0]
+                : invokeString(attributesGetNameMethod, albumAttrs);
+        String albumArtist = albumSnap != null && !isBlank(albumSnap[1])
+                ? albumSnap[1]
+                : invokeString(attributesGetArtistNameMethod, albumAttrs);
 
         List<String> genres = new ArrayList<>();
         List<String> isrcs = new ArrayList<>();
         collectAttributesGenres(albumAttrs, genres);
 
         Map<String, WeakReference<Object>> trackMap = new LinkedHashMap<>();
+        Map<String, String[]> rawTrackMetaById = new ConcurrentHashMap<>();
         List<String> trackIds = new ArrayList<>(tracks.length);
         List<String> allIds = new ArrayList<>(tracks.length + 1);
         Map<String, String> signatures = new ConcurrentHashMap<>();
@@ -1054,6 +1127,7 @@ final class TitleScopeHooks {
             allIds.add(albumMediaId);
             Object albumAlias = handles.effectiveAlias(albumMediaId);
             if (albumAlias != null && isAliasObjectAllowedFast(cfg, albumAlias)) {
+                recordAliasInSearchIndex(albumMediaId, albumName, albumArtist, albumName, albumAlias);
                 if (aliasHasAlbumTitle(albumAlias)) {
                     albumDirectApplied = true;
                 }
@@ -1083,12 +1157,40 @@ final class TitleScopeHooks {
             if (trackId == null) {
                 continue;
             }
+            String[] trackSnap = handles.attributeSnapshot(trackAttrs);
+            String rawTrackTitle = trackSnap != null && !isBlank(trackSnap[0])
+                    ? trackSnap[0]
+                    : invokeString(attributesGetNameMethod, trackAttrs);
+            String rawTrackArtist = trackSnap != null && !isBlank(trackSnap[1])
+                    ? trackSnap[1]
+                    : invokeString(attributesGetArtistNameMethod, trackAttrs);
+            String rawTrackAlbum = trackSnap != null && !isBlank(trackSnap[2])
+                    ? trackSnap[2]
+                    : invokeString(attributesGetAlbumNameMethod, trackAttrs);
+            if (!isBlank(rawTrackAlbum) || !isBlank(albumName)) {
+                rawTrackMetaById.put(trackId, new String[]{
+                        rawTrackTitle,
+                        rawTrackArtist,
+                        !isBlank(rawTrackAlbum) ? rawTrackAlbum : albumName
+                });
+            } else {
+                rawTrackMetaById.put(trackId, new String[]{rawTrackTitle, rawTrackArtist, null});
+            }
+
             handles.registerLibraryEntity(trackId, track, handles.kindSong, trackAttrs, false, true);
             trackMap.put(trackId, new WeakReference<>(track));
             trackIds.add(trackId);
             allIds.add(trackId);
             Object trackAlias = handles.effectiveAlias(trackId);
             if (trackAlias != null && isAliasObjectAllowedFast(cfg, trackAlias)) {
+                String[] rawTrack = rawTrackMetaById.get(trackId);
+                recordAliasInSearchIndex(
+                        trackId,
+                        rawTrack != null ? rawTrack[0] : null,
+                        rawTrack != null ? rawTrack[1] : null,
+                        rawTrack != null ? rawTrack[2] : null,
+                        trackAlias
+                );
                 if (fallbackTrackAlias == null
                         && !isBlank(AmppReflect.getStringFieldFast(aliasAlbumField, trackAlias))) {
                     fallbackTrackAlias = trackAlias;
@@ -1101,6 +1203,11 @@ final class TitleScopeHooks {
 
         if (!albumDirectApplied && fallbackTrackAlias != null
                 && applyTrackAliasToAlbumEntity(albumEntity, fallbackTrackAlias, cfg)) {
+            if (albumMediaId != null) {
+                String fallbackAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, fallbackTrackAlias);
+                String fallbackArtist = AmppReflect.getStringFieldFast(aliasArtistField, fallbackTrackAlias);
+                searchIndex.record(albumMediaId, albumName, albumArtist, albumName, fallbackAlbum, fallbackArtist, fallbackAlbum);
+            }
             anyPreCachedApplied = true;
         }
 
@@ -1133,7 +1240,10 @@ final class TitleScopeHooks {
                 vm,
                 albumEntity,
                 albumMediaId,
+                albumName,
+                albumArtist,
                 trackMap,
+                rawTrackMetaById,
                 signatures,
                 albumDirectApplied,
                 westernAlbumCandidate
@@ -1322,6 +1432,10 @@ final class TitleScopeHooks {
         if (handles == null) {
             return;
         }
+        String[] accountRaw = handles.accountMetadata(mediaId);
+        if (accountRaw != null) {
+            recordAliasInSearchIndex(mediaId, accountRaw[0], accountRaw[1], null, alias);
+        }
         ScopeConfig cfg = configRef.get();
         if (cfg.optimizeAlbumPage) {
             onCollection2OriginalOverrideApplied(handles, mediaId, alias);
@@ -1346,8 +1460,16 @@ final class TitleScopeHooks {
         }
 
         boolean isAlbum = mediaId.equals(session.albumMediaId);
-        if (isAlbum && aliasHasAlbumTitle(alias)) {
-            session.albumDirectAliasApplied.set(true);
+        if (isAlbum) {
+            recordAliasInSearchIndex(mediaId, session.rawAlbumName, session.rawAlbumArtist, session.rawAlbumName, alias);
+            if (aliasHasAlbumTitle(alias)) {
+                session.albumDirectAliasApplied.set(true);
+            }
+        } else {
+            String[] rawTrack = session.rawTrackMetaById.get(mediaId);
+            if (rawTrack != null) {
+                recordAliasInSearchIndex(mediaId, rawTrack[0], rawTrack[1], rawTrack[2], alias);
+            }
         }
         String sig = aliasSignature(alias);
         String prevSig = session.lastAppliedSignatureById.get(mediaId);
@@ -1705,6 +1827,14 @@ final class TitleScopeHooks {
             session.itemsByMediaId.put(mediaId, new WeakReference<>(item));
             librarySessionByMediaId.put(mediaId, sessionRef);
 
+            String[] rawItemMeta = session.rawMetaByMediaId.get(mediaId);
+            if (rawItemMeta == null) {
+                rawItemMeta = captureLibraryItemRawMeta(handles, item, mediaId);
+                if (rawItemMeta != null) {
+                    session.rawMetaByMediaId.put(mediaId, rawItemMeta);
+                }
+            }
+
             if (!mediaId.equals(session.registeredItems.get(item))) {
                 handles.registerPlaybackItem(mediaId, item, false, true);
                 session.registeredItems.put(item, mediaId);
@@ -1712,6 +1842,9 @@ final class TitleScopeHooks {
 
             Object alias = handles.effectiveAlias(mediaId);
             if (alias != null && isAliasObjectAllowedFast(cfg, alias)) {
+                if (rawItemMeta != null) {
+                    recordAliasInSearchIndex(mediaId, rawItemMeta[0], rawItemMeta[1], rawItemMeta[2], alias);
+                }
                 String sig = aliasSignature(alias);
                 String scopedSig = mediaId + ":" + sig;
                 boolean itemNeedsApply = !scopedSig.equals(session.lastAppliedSignatureByItem.get(item));
@@ -1796,6 +1929,19 @@ final class TitleScopeHooks {
         }
         Object effective = handles.effectiveAlias(mediaId);
         Object targetAlias = (effective != null && isAliasObjectAllowedFast(cfg, effective)) ? effective : alias;
+        String[] rawItemMeta = session.rawMetaByMediaId.get(mediaId);
+        if (rawItemMeta == null) {
+            rawItemMeta = handles.accountMetadata(mediaId);
+        }
+        if (rawItemMeta != null && targetAlias != null && isAliasObjectAllowedFast(cfg, targetAlias)) {
+            recordAliasInSearchIndex(
+                    mediaId,
+                    rawItemMeta[0],
+                    rawItemMeta[1],
+                    rawItemMeta.length > 2 ? rawItemMeta[2] : null,
+                    targetAlias
+            );
+        }
         String sig = aliasSignature(targetAlias);
         if (!sig.equals(session.lastAppliedSignatureByMediaId.get(mediaId))) {
             session.pendingRebindMediaIds.add(mediaId);
@@ -2381,6 +2527,7 @@ final class TitleScopeHooks {
                 this.bridgeHandles = handles;
                 this.bridgeCaptured = true;
                 context.log("Captured HleMetadataSurfaceBridge successfully", null);
+                seedSearchIndexFromBridgeAsync(handles, configRef.get());
                 final List<LibraryDetailsSession> activeSessions;
                 synchronized (librarySessionsByFragment) {
                     activeSessions = new ArrayList<>(librarySessionsByFragment.values());
@@ -2533,6 +2680,7 @@ final class TitleScopeHooks {
         Runnable scanRunnable;
         Runnable rebindRunnable;
         final Map<String, WeakReference<Object>> itemsByMediaId = new ConcurrentHashMap<>();
+        final Map<String, String[]> rawMetaByMediaId = new ConcurrentHashMap<>();
         final Map<String, Long> lastScheduledAtMs = new ConcurrentHashMap<>();
         final Map<String, Integer> scheduleAttempts = new ConcurrentHashMap<>();
         final Map<Object, String> registeredItems = Collections.synchronizedMap(new WeakHashMap<>());
@@ -2559,7 +2707,10 @@ final class TitleScopeHooks {
         final WeakReference<Object> viewModelRef;
         final WeakReference<Object> albumEntityRef;
         final String albumMediaId;
+        final String rawAlbumName;
+        final String rawAlbumArtist;
         final Map<String, WeakReference<Object>> trackEntitiesById;
+        final Map<String, String[]> rawTrackMetaById;
         final Map<String, String> lastAppliedSignatureById;
         final AtomicBoolean refreshScheduled = new AtomicBoolean(false);
         final AtomicBoolean headerTriggered = new AtomicBoolean(false);
@@ -2570,7 +2721,10 @@ final class TitleScopeHooks {
                 Object viewModel,
                 Object albumEntity,
                 String albumMediaId,
+                String rawAlbumName,
+                String rawAlbumArtist,
                 Map<String, WeakReference<Object>> trackEntitiesById,
+                Map<String, String[]> rawTrackMetaById,
                 Map<String, String> lastAppliedSignatureById,
                 boolean albumDirectAliasApplied,
                 boolean hasWesternTrackMark
@@ -2578,10 +2732,867 @@ final class TitleScopeHooks {
             this.viewModelRef = new WeakReference<>(viewModel);
             this.albumEntityRef = new WeakReference<>(albumEntity);
             this.albumMediaId = albumMediaId;
+            this.rawAlbumName = rawAlbumName;
+            this.rawAlbumArtist = rawAlbumArtist;
             this.trackEntitiesById = trackEntitiesById;
+            this.rawTrackMetaById = rawTrackMetaById;
             this.lastAppliedSignatureById = lastAppliedSignatureById;
             this.albumDirectAliasApplied = new AtomicBoolean(albumDirectAliasApplied);
             this.hasWesternTrackMark = hasWesternTrackMark;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Apple Music 7.1.0-1629 Library Search Reverse Lookup
+    // -------------------------------------------------------------------------
+
+    private void installLibrarySearchHooks(ClassLoader hostLoader) {
+        Class<?> svNativeCls = AmppReflect.loadClassOrNull(hostLoader, CLS_SV_MEDIA_LIBRARY_NATIVE);
+        Class<?> vecCls = AmppReflect.loadClassOrNull(hostLoader, CLS_SV_QUERY_RESULTS_VECTOR);
+        Class<?> companionCls = AmppReflect.loadClassOrNull(hostLoader, CLS_SEARCH_SESSION_COMPANION);
+        Class<?> respCls = AmppReflect.loadClassOrNull(hostLoader, CLS_SEARCH_RESULTS_RESPONSE);
+        Class<?> sectionCls = AmppReflect.loadClassOrNull(hostLoader, CLS_SEARCH_SECTION_RESULT);
+
+        if (svNativeCls == null || vecCls == null || companionCls == null || respCls == null || sectionCls == null) {
+            context.log(
+                    "library search targets missing: sv=" + (svNativeCls != null)
+                            + ", vec=" + (vecCls != null)
+                            + ", comp=" + (companionCls != null)
+                            + ", resp=" + (respCls != null)
+                            + ", sec=" + (sectionCls != null),
+                    null
+            );
+            return;
+        }
+
+        Method searchPatternM = AmppReflect.findMethod(svNativeCls, "searchForPattern", 3);
+        Method vecSizeM = AmppReflect.findMethodInHierarchy(vecCls, "size", 0);
+        Method vecClearM = AmppReflect.findMethodInHierarchy(vecCls, "clear", 0);
+        Method vecDeallocM = AmppReflect.findMethodInHierarchy(vecCls, "deallocate", 0);
+        Method transformM = AmppReflect.findMethod(companionCls, "transformSearchResultsToMediaApi", 1);
+
+        if (searchPatternM == null || vecSizeM == null || transformM == null) {
+            context.log("library search methods missing", null);
+            return;
+        }
+
+        Class<?> holderCls = transformM.getParameterTypes()[0];
+        Field patternF = null;
+        Field vectorF = null;
+        for (Field f : holderCls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            if (patternF == null && f.getType() == String.class) {
+                f.setAccessible(true);
+                patternF = f;
+            } else if (vectorF == null && vecCls.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                vectorF = f;
+            }
+        }
+
+        Method secGetDataM = AmppReflect.findMethodInHierarchy(sectionCls, "getData", 0);
+        Method secSetDataM = AmppReflect.findMethodInHierarchy(sectionCls, "setData", 1);
+        java.lang.reflect.Constructor<?> secCtor = null;
+        try {
+            secCtor = sectionCls.getDeclaredConstructor();
+            secCtor.setAccessible(true);
+        } catch (Throwable ignored) {
+        }
+
+        String[] sectionSpecs = new String[]{
+                "getTop", "setTop",
+                "getArtist", "setArtist",
+                "getAlbum", "setAlbum",
+                "getSong", "setSong",
+                "getMusic_video", "setMusic_video",
+                "getPlaylist", "setPlaylist",
+                "getComposer", "setComposer",
+                "getGenre", "setGenre",
+                "getEpisode", "setEpisode",
+                "getTv_movies", "setTv_movies"
+        };
+        List<SectionAccessor> accessors = new ArrayList<>();
+        for (int i = 0; i < sectionSpecs.length; i += 2) {
+            Method g = AmppReflect.findMethodInHierarchy(respCls, sectionSpecs[i], 0);
+            Method s = AmppReflect.findMethodInHierarchy(respCls, sectionSpecs[i + 1], 1);
+            if (g != null && s != null) {
+                accessors.add(new SectionAccessor(sectionSpecs[i], g, s));
+            }
+        }
+
+        if (patternF == null || vectorF == null || secGetDataM == null || secSetDataM == null || accessors.isEmpty()) {
+            context.log("library search field/section resolution incomplete", null);
+            return;
+        }
+
+        this.svSearchForPatternMethod = searchPatternM;
+        this.svVectorSizeMethod = vecSizeM;
+        this.svVectorClearMethod = vecClearM;
+        this.svVectorDeallocateMethod = vecDeallocM;
+        this.searchTransformMethod = transformM;
+        this.searchHolderPatternField = patternF;
+        this.searchHolderVectorField = vectorF;
+        this.sectionGetDataMethod = secGetDataM;
+        this.sectionSetDataMethod = secSetDataM;
+        this.sectionDefaultCtor = secCtor;
+        this.searchSectionAccessors = accessors.toArray(new SectionAccessor[0]);
+
+        if (registerObserve(searchPatternM, new PluginObserver() {
+            @Override
+            public void after(PluginObservation call) {
+                if (Boolean.TRUE.equals(inExtraLibrarySearch.get())) {
+                    return;
+                }
+                try {
+                    if (call.getThrowable() != null || !configRef.get().optimizeLibrarySearch) {
+                        return;
+                    }
+                    Object primaryVec = call.getResult();
+                    Object nativeLib = call.getReceiver();
+                    Object[] args = call.getArguments();
+                    if (primaryVec == null || nativeLib == null || args == null || args.length < 3) {
+                        return;
+                    }
+                    String pattern = args[0] instanceof String ? (String) args[0] : null;
+                    if (!LibrarySearchIndex.isEligibleQuery(pattern)) {
+                        return;
+                    }
+                    BridgeHandles handles = bridgeHandles;
+                    List<LibrarySearchIndex.LiveCandidate> liveCandidates =
+                            collectLiveSearchCandidates(handles, configRef.get());
+                    LibrarySearchIndex.QueryPlan plan =
+                            searchIndex.buildQueryPlan(pattern, MAX_EXTRA_SEARCH_TERMS, liveCandidates);
+                    if (plan.altPatterns.isEmpty()) {
+                        return;
+                    }
+
+                    List<Object> extraVectors = new ArrayList<>(plan.altPatterns.size());
+                    inExtraLibrarySearch.set(Boolean.TRUE);
+                    try {
+                        for (String altPattern : plan.altPatterns) {
+                            Object extraVec = invokeSafe(
+                                    svSearchForPatternMethod,
+                                    nativeLib,
+                                    altPattern,
+                                    args[1],
+                                    args[2]
+                            );
+                            if (extraVec == null) {
+                                continue;
+                            }
+                            if (getNativeVectorSize(extraVec) > 0L) {
+                                extraVectors.add(extraVec);
+                            } else {
+                                releaseNativeVector(extraVec);
+                            }
+                        }
+                    } finally {
+                        inExtraLibrarySearch.remove();
+                    }
+
+                    if (!extraVectors.isEmpty()) {
+                        putPendingExtraSearch(primaryVec, new PendingExtraSearch(
+                                System.currentTimeMillis(),
+                                plan,
+                                extraVectors
+                        ));
+                    }
+                } catch (Throwable err) {
+                    context.log("searchForPattern observe error", err);
+                }
+            }
+        })) {
+            searchHookCount++;
+        }
+
+        if (registerObserve(transformM, new PluginObserver() {
+            @Override
+            public void after(PluginObservation call) {
+                if (Boolean.TRUE.equals(inExtraTransform.get())) {
+                    return;
+                }
+                PendingExtraSearch pending = null;
+                try {
+                    if (call.getThrowable() != null) {
+                        return;
+                    }
+                    Object companion = call.getReceiver();
+                    Object primaryResp = call.getResult();
+                    Object[] args = call.getArguments();
+                    Object holder = (args != null && args.length > 0) ? args[0] : null;
+                    if (companion == null || primaryResp == null || holder == null) {
+                        return;
+                    }
+                    Object primaryVec = AmppReflect.getFieldFast(searchHolderVectorField, holder);
+                    pending = removePendingExtraSearch(primaryVec);
+
+                    BridgeHandles handles = bridgeHandles;
+                    ScopeConfig cfg = configRef.get();
+                    if (handles != null) {
+                        indexSearchResultsResponse(primaryResp, handles, cfg);
+                    }
+
+                    if (pending == null || pending.extraVectors.isEmpty() || !cfg.optimizeLibrarySearch) {
+                        return;
+                    }
+
+                    String savedPattern = AmppReflect.getStringFieldFast(searchHolderPatternField, holder);
+                    List<Object> extraResponses = new ArrayList<>(pending.extraVectors.size());
+                    inExtraTransform.set(Boolean.TRUE);
+                    try {
+                        for (int i = 0; i < pending.extraVectors.size(); i++) {
+                            Object extraVec = pending.extraVectors.get(i);
+                            pending.extraVectors.set(i, null);
+                            if (extraVec == null) {
+                                continue;
+                            }
+                            try {
+                                searchHolderVectorField.set(holder, extraVec);
+                                Object extraResp = invokeSafe(searchTransformMethod, companion, holder);
+                                if (extraResp != null) {
+                                    extraResponses.add(extraResp);
+                                }
+                            } finally {
+                                searchHolderVectorField.set(holder, primaryVec);
+                                releaseNativeVector(extraVec);
+                            }
+                        }
+                    } finally {
+                        inExtraTransform.remove();
+                        if (savedPattern != null) {
+                            try {
+                                searchHolderPatternField.set(holder, savedPattern);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+
+                    for (Object extraResp : extraResponses) {
+                        if (handles != null) {
+                            indexSearchResultsResponse(extraResp, handles, cfg);
+                        }
+                    }
+                    int mergedCount = mergeSearchResponses(primaryResp, extraResponses, pending.plan, handles);
+                    if (mergedCount > 0) {
+                        searchHitCount.addAndGet(mergedCount);
+                    }
+                } catch (Throwable err) {
+                    context.log("transformSearchResultsToMediaApi observe error", err);
+                } finally {
+                    if (pending != null) {
+                        releasePendingExtraSearch(pending);
+                    }
+                }
+            }
+        })) {
+            searchHookCount++;
+        }
+    }
+
+    private String invokeString(Method method, Object target) {
+        if (method == null || target == null) {
+            return null;
+        }
+        Object res = invokeSafe(method, target);
+        return res instanceof String ? (String) res : null;
+    }
+
+    private void recordAliasInSearchIndex(
+            String mediaId,
+            String rawTitle,
+            String rawArtist,
+            String rawAlbum,
+            Object alias
+    ) {
+        if (mediaId == null || alias == null) {
+            return;
+        }
+        String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+        String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+        String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+        searchIndex.record(mediaId, rawTitle, rawArtist, rawAlbum, aliasTitle, aliasArtist, aliasAlbum);
+    }
+
+    private String[] captureLibraryItemRawMeta(BridgeHandles handles, Object item, String mediaId) {
+        String[] accountRaw = handles != null ? handles.accountMetadata(mediaId) : null;
+        String rawTitle = (accountRaw != null && !isBlank(accountRaw[0]))
+                ? accountRaw[0]
+                : invokeString(itemGetTitleMethod, item);
+        String rawArtist = (accountRaw != null && accountRaw.length > 1 && !isBlank(accountRaw[1]))
+                ? accountRaw[1]
+                : invokeString(itemGetArtistNameMethod, item);
+        String rawAlbum = invokeString(itemGetCollectionNameMethod, item);
+        if (isBlank(rawTitle) && isBlank(rawArtist) && isBlank(rawAlbum)) {
+            return null;
+        }
+        return new String[]{rawTitle, rawArtist, rawAlbum};
+    }
+
+    private void seedSearchIndexFromBridgeAsync(final BridgeHandles handles, final ScopeConfig cfg) {
+        if (handles == null) {
+            return;
+        }
+        searchIndex.runBackground(() -> {
+            Set<String> seededIds = new LinkedHashSet<>();
+            if (handles.storeOriginalMetadataMap != null) {
+                for (Map.Entry<?, ?> entry : handles.storeOriginalMetadataMap.entrySet()) {
+                    if (!(entry.getKey() instanceof String) || entry.getValue() == null) {
+                        continue;
+                    }
+                    String mediaId = (String) entry.getKey();
+                    Object alias = entry.getValue();
+                    if (!isAliasObjectAllowedFast(cfg, alias)) {
+                        continue;
+                    }
+                    String[] accountRaw = handles.accountMetadata(mediaId);
+                    if (accountRaw == null) {
+                        continue;
+                    }
+                    String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                    String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                    String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+                    if (isBlank(aliasArtist) && handles.storeOriginalArtistMap != null) {
+                        Object artistAlias = handles.storeOriginalArtistMap.get(mediaId);
+                        if (artistAlias != null && isAliasObjectAllowedFast(cfg, artistAlias)) {
+                            aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, artistAlias);
+                        }
+                    }
+                    searchIndex.record(mediaId, accountRaw[0], accountRaw[1], null, aliasTitle, aliasArtist, aliasAlbum);
+                    seededIds.add(mediaId);
+                }
+            }
+            if (handles.storeOriginalArtistMap != null) {
+                for (Map.Entry<?, ?> entry : handles.storeOriginalArtistMap.entrySet()) {
+                    if (!(entry.getKey() instanceof String) || entry.getValue() == null) {
+                        continue;
+                    }
+                    String mediaId = (String) entry.getKey();
+                    if (seededIds.contains(mediaId)) {
+                        continue;
+                    }
+                    Object artistAlias = entry.getValue();
+                    if (!isAliasObjectAllowedFast(cfg, artistAlias)) {
+                        continue;
+                    }
+                    String[] accountRaw = handles.accountMetadata(mediaId);
+                    if (accountRaw == null) {
+                        continue;
+                    }
+                    String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, artistAlias);
+                    searchIndex.record(mediaId, accountRaw[0], accountRaw[1], null, null, aliasArtist, null);
+                }
+            }
+        });
+    }
+
+    private List<LibrarySearchIndex.LiveCandidate> collectLiveSearchCandidates(BridgeHandles handles, ScopeConfig cfg) {
+        if (handles == null) {
+            return Collections.emptyList();
+        }
+        List<LibrarySearchIndex.LiveCandidate> out = new ArrayList<>();
+        Set<String> seenIds = new LinkedHashSet<>();
+
+        if (handles.storeOriginalMetadataMap != null) {
+            for (Map.Entry<?, ?> entry : handles.storeOriginalMetadataMap.entrySet()) {
+                if (!(entry.getKey() instanceof String) || entry.getValue() == null) {
+                    continue;
+                }
+                String mediaId = (String) entry.getKey();
+                Object alias = entry.getValue();
+                if (!isAliasObjectAllowedFast(cfg, alias)) {
+                    continue;
+                }
+                String[] raw = handles.accountMetadata(mediaId);
+                String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+                if (isBlank(aliasArtist) && handles.storeOriginalArtistMap != null) {
+                    Object artAlias = handles.storeOriginalArtistMap.get(mediaId);
+                    if (artAlias != null && isAliasObjectAllowedFast(cfg, artAlias)) {
+                        aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, artAlias);
+                    }
+                }
+                out.add(new LibrarySearchIndex.LiveCandidate(
+                        mediaId,
+                        raw != null ? raw[0] : "",
+                        raw != null ? raw[1] : "",
+                        "",
+                        aliasTitle,
+                        aliasArtist,
+                        aliasAlbum,
+                        raw == null
+                ));
+                seenIds.add(mediaId);
+            }
+        }
+
+        if (handles.storeOriginalArtistMap != null) {
+            for (Map.Entry<?, ?> entry : handles.storeOriginalArtistMap.entrySet()) {
+                if (!(entry.getKey() instanceof String) || entry.getValue() == null) {
+                    continue;
+                }
+                String mediaId = (String) entry.getKey();
+                if (seenIds.contains(mediaId)) {
+                    continue;
+                }
+                Object artAlias = entry.getValue();
+                if (!isAliasObjectAllowedFast(cfg, artAlias)) {
+                    continue;
+                }
+                String[] raw = handles.accountMetadata(mediaId);
+                if (raw == null) {
+                    continue;
+                }
+                out.add(new LibrarySearchIndex.LiveCandidate(
+                        mediaId,
+                        raw[0],
+                        raw[1],
+                        "",
+                        "",
+                        AmppReflect.getStringFieldFast(aliasArtistField, artAlias),
+                        "",
+                        false
+                ));
+                seenIds.add(mediaId);
+            }
+        }
+
+        if (handles.originalCacheMemoryMap != null) {
+            List<Map.Entry<String, Object>> snapshot = new ArrayList<>();
+            synchronized (handles.originalCacheMemoryMap) {
+                for (Map.Entry<?, ?> entry : handles.originalCacheMemoryMap.entrySet()) {
+                    if (entry.getKey() instanceof String && entry.getValue() != null) {
+                        snapshot.add(new java.util.AbstractMap.SimpleImmutableEntry<>(
+                                (String) entry.getKey(),
+                                entry.getValue()
+                        ));
+                    }
+                }
+            }
+            for (Map.Entry<String, Object> entry : snapshot) {
+                String mediaId = extractMediaIdFromCacheKey(entry.getKey());
+                if (mediaId == null || seenIds.contains(mediaId) || searchIndex.get(mediaId) != null) {
+                    continue;
+                }
+                Object alias = entry.getValue();
+                if (!isAliasObjectAllowedFast(cfg, alias)) {
+                    continue;
+                }
+                String[] raw = handles.accountMetadata(mediaId);
+                out.add(new LibrarySearchIndex.LiveCandidate(
+                        mediaId,
+                        raw != null ? raw[0] : "",
+                        raw != null ? raw[1] : "",
+                        "",
+                        AmppReflect.getStringFieldFast(aliasTitleField, alias),
+                        AmppReflect.getStringFieldFast(aliasArtistField, alias),
+                        AmppReflect.getStringFieldFast(aliasAlbumField, alias),
+                        raw == null
+                ));
+                seenIds.add(mediaId);
+            }
+        }
+
+        return out;
+    }
+
+    private static String extractMediaIdFromCacheKey(String key) {
+        if (key == null || key.isEmpty()) {
+            return null;
+        }
+        int lastColon = key.lastIndexOf(':');
+        String tail = lastColon >= 0 ? key.substring(lastColon + 1) : key;
+        return isDigits(tail) ? tail.trim() : null;
+    }
+
+    private long getNativeVectorSize(Object vec) {
+        Object res = invokeSafe(svVectorSizeMethod, vec);
+        return res instanceof Number ? ((Number) res).longValue() : 0L;
+    }
+
+    private void releaseNativeVector(Object vec) {
+        if (vec == null) {
+            return;
+        }
+        if (svVectorClearMethod != null) {
+            invokeSafe(svVectorClearMethod, vec);
+        }
+        if (svVectorDeallocateMethod != null) {
+            invokeSafe(svVectorDeallocateMethod, vec);
+        }
+    }
+
+    private void putPendingExtraSearch(Object primaryVec, PendingExtraSearch pending) {
+        if (primaryVec == null || pending == null) {
+            return;
+        }
+        List<PendingExtraSearch> toRelease = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        synchronized (pendingSearchLock) {
+            Iterator<Map.Entry<IdentityKey, PendingExtraSearch>> it = pendingExtraSearches.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<IdentityKey, PendingExtraSearch> entry = it.next();
+                if (now - entry.getValue().createdAtMs > PENDING_EXTRA_SEARCH_TTL_MS) {
+                    toRelease.add(entry.getValue());
+                    it.remove();
+                }
+            }
+            while (pendingExtraSearches.size() >= MAX_PENDING_EXTRA_SEARCHES) {
+                Iterator<Map.Entry<IdentityKey, PendingExtraSearch>> oldestIt = pendingExtraSearches.entrySet().iterator();
+                if (!oldestIt.hasNext()) {
+                    break;
+                }
+                toRelease.add(oldestIt.next().getValue());
+                oldestIt.remove();
+            }
+            PendingExtraSearch prev = pendingExtraSearches.put(new IdentityKey(primaryVec), pending);
+            if (prev != null) {
+                toRelease.add(prev);
+            }
+        }
+        for (PendingExtraSearch old : toRelease) {
+            releasePendingExtraSearch(old);
+        }
+    }
+
+    private PendingExtraSearch removePendingExtraSearch(Object primaryVec) {
+        if (primaryVec == null) {
+            return null;
+        }
+        synchronized (pendingSearchLock) {
+            return pendingExtraSearches.remove(new IdentityKey(primaryVec));
+        }
+    }
+
+    private void releaseAllPendingSearches() {
+        List<PendingExtraSearch> drained;
+        synchronized (pendingSearchLock) {
+            if (pendingExtraSearches.isEmpty()) {
+                return;
+            }
+            drained = new ArrayList<>(pendingExtraSearches.values());
+            pendingExtraSearches.clear();
+        }
+        for (PendingExtraSearch item : drained) {
+            releasePendingExtraSearch(item);
+        }
+    }
+
+    private void releasePendingExtraSearch(PendingExtraSearch pending) {
+        if (pending == null || pending.extraVectors == null) {
+            return;
+        }
+        for (int i = 0; i < pending.extraVectors.size(); i++) {
+            Object vec = pending.extraVectors.get(i);
+            pending.extraVectors.set(i, null);
+            releaseNativeVector(vec);
+        }
+    }
+
+    private void indexSearchResultsResponse(Object resp, BridgeHandles handles, ScopeConfig cfg) {
+        if (resp == null || searchSectionAccessors == null || sectionGetDataMethod == null) {
+            return;
+        }
+        for (SectionAccessor accessor : searchSectionAccessors) {
+            Object section = invokeSafe(accessor.getter, resp);
+            if (section == null) {
+                continue;
+            }
+            Object listObj = invokeSafe(sectionGetDataMethod, section);
+            if (!(listObj instanceof List<?>)) {
+                continue;
+            }
+            for (Object entity : (List<?>) listObj) {
+                if (entity == null) {
+                    continue;
+                }
+                String mediaId = resolveEntityMediaId(handles, entity);
+                if (mediaId == null) {
+                    continue;
+                }
+                Object eff = handles.effectiveAlias(mediaId);
+                if (eff == null || !isAliasObjectAllowedFast(cfg, eff)) {
+                    continue;
+                }
+                Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+                String[] snap = handles.attributeSnapshot(attrs);
+                String rawName = snap != null && !isBlank(snap[0])
+                        ? snap[0]
+                        : invokeString(attributesGetNameMethod, attrs);
+                String rawArtist = snap != null && !isBlank(snap[1])
+                        ? snap[1]
+                        : invokeString(attributesGetArtistNameMethod, attrs);
+                String rawAlbum = snap != null && !isBlank(snap[2])
+                        ? snap[2]
+                        : invokeString(attributesGetAlbumNameMethod, attrs);
+                String entityType = invokeString(mediaEntityGetTypeMethod, entity);
+                boolean isAlbumEntity = entityType != null && entityType.toLowerCase(Locale.ROOT).contains("album");
+                boolean isArtistEntity = entityType != null && entityType.toLowerCase(Locale.ROOT).contains("artist");
+                if (isArtistEntity) {
+                    searchIndex.record(
+                            mediaId,
+                            null,
+                            rawName,
+                            null,
+                            null,
+                            AmppReflect.getStringFieldFast(aliasArtistField, eff),
+                            null
+                    );
+                } else if (isAlbumEntity) {
+                    recordAliasInSearchIndex(mediaId, rawName, rawArtist, rawName, eff);
+                } else {
+                    recordAliasInSearchIndex(mediaId, rawName, rawArtist, rawAlbum, eff);
+                }
+            }
+        }
+    }
+
+    private int mergeSearchResponses(
+            Object primaryResp,
+            List<Object> extraResponses,
+            LibrarySearchIndex.QueryPlan plan,
+            BridgeHandles handles
+    ) {
+        if (primaryResp == null || extraResponses == null || extraResponses.isEmpty() || searchSectionAccessors == null) {
+            return 0;
+        }
+        int totalMerged = 0;
+        SectionAccessor topAccessor = null;
+        List<Object> fallbackTopCandidates = new ArrayList<>();
+
+        for (SectionAccessor accessor : searchSectionAccessors) {
+            if ("getTop".equals(accessor.name)) {
+                topAccessor = accessor;
+            }
+            Object primarySection = invokeSafe(accessor.getter, primaryResp);
+            List<Object> primaryList = null;
+            if (primarySection != null) {
+                Object rawList = invokeSafe(sectionGetDataMethod, primarySection);
+                if (rawList instanceof List<?>) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> cast = (List<Object>) rawList;
+                    primaryList = cast;
+                }
+            }
+
+            Set<String> seenKeys = new LinkedHashSet<>();
+            List<Object> mergedList = new ArrayList<>();
+            if (primaryList != null) {
+                for (Object item : primaryList) {
+                    if (item == null) {
+                        continue;
+                    }
+                    String key = buildEntityDedupKey(item, handles);
+                    if (seenKeys.add(key)) {
+                        mergedList.add(item);
+                    }
+                }
+            }
+
+            int addedInSection = 0;
+            for (Object extraResp : extraResponses) {
+                Object extraSection = invokeSafe(accessor.getter, extraResp);
+                if (extraSection == null) {
+                    continue;
+                }
+                Object extraRawList = invokeSafe(sectionGetDataMethod, extraSection);
+                if (!(extraRawList instanceof List<?>)) {
+                    continue;
+                }
+                for (Object item : (List<?>) extraRawList) {
+                    if (item == null) {
+                        continue;
+                    }
+                    if (!shouldIncludeMergedEntity(item, plan, handles)) {
+                        continue;
+                    }
+                    String key = buildEntityDedupKey(item, handles);
+                    if (seenKeys.add(key)) {
+                        mergedList.add(item);
+                        addedInSection++;
+                        if (!"getTop".equals(accessor.name)
+                                && ("getArtist".equals(accessor.name)
+                                    || "getAlbum".equals(accessor.name)
+                                    || "getSong".equals(accessor.name)
+                                    || "getMusic_video".equals(accessor.name)
+                                    || "getPlaylist".equals(accessor.name))) {
+                            fallbackTopCandidates.add(item);
+                        }
+                    }
+                }
+            }
+
+            if (addedInSection > 0) {
+                totalMerged += addedInSection;
+                if (primarySection == null && sectionDefaultCtor != null) {
+                    try {
+                        primarySection = sectionDefaultCtor.newInstance();
+                        invokeSafe(accessor.setter, primaryResp, primarySection);
+                    } catch (Throwable ignored) {
+                        primarySection = null;
+                    }
+                }
+                if (primarySection != null) {
+                    invokeSafe(sectionSetDataMethod, primarySection, mergedList);
+                }
+            }
+        }
+
+        if (totalMerged > 0 && topAccessor != null && !fallbackTopCandidates.isEmpty()) {
+            Object topSection = invokeSafe(topAccessor.getter, primaryResp);
+            Object topListObj = topSection != null ? invokeSafe(sectionGetDataMethod, topSection) : null;
+            boolean topEmpty = !(topListObj instanceof List<?>) || ((List<?>) topListObj).isEmpty();
+            if (topEmpty) {
+                List<Object> topItems = new ArrayList<>(6);
+                Set<String> topKeys = new LinkedHashSet<>();
+                for (Object candidate : fallbackTopCandidates) {
+                    if (topItems.size() >= 6) {
+                        break;
+                    }
+                    String key = buildEntityDedupKey(candidate, handles);
+                    if (topKeys.add(key)) {
+                        topItems.add(candidate);
+                    }
+                }
+                if (!topItems.isEmpty()) {
+                    if (topSection == null && sectionDefaultCtor != null) {
+                        try {
+                            topSection = sectionDefaultCtor.newInstance();
+                            invokeSafe(topAccessor.setter, primaryResp, topSection);
+                        } catch (Throwable ignored) {
+                            topSection = null;
+                        }
+                    }
+                    if (topSection != null) {
+                        invokeSafe(sectionSetDataMethod, topSection, topItems);
+                    }
+                }
+            }
+        }
+        return totalMerged;
+    }
+
+    private boolean shouldIncludeMergedEntity(
+            Object entity,
+            LibrarySearchIndex.QueryPlan plan,
+            BridgeHandles handles
+    ) {
+        if (plan == null || plan.normalizedQuery.isEmpty()) {
+            return true;
+        }
+        String mediaId = handles != null ? resolveEntityMediaId(handles, entity) : null;
+        if (mediaId != null && plan.matchedMediaIds.contains(mediaId)) {
+            return true;
+        }
+        if (handles != null && mediaId != null) {
+            Object eff = handles.effectiveAlias(mediaId);
+            if (eff != null) {
+                String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, eff);
+                String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, eff);
+                String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, eff);
+                if (LibrarySearchIndex.matchesQuery(aliasTitle, plan.normalizedQuery)
+                        || LibrarySearchIndex.matchesQuery(aliasArtist, plan.normalizedQuery)
+                        || LibrarySearchIndex.matchesQuery(aliasAlbum, plan.normalizedQuery)) {
+                    return true;
+                }
+            }
+        }
+        if (mediaId != null) {
+            LibrarySearchIndex.Entry indexed = searchIndex.get(mediaId);
+            if (indexed != null) {
+                if (LibrarySearchIndex.matchesQuery(indexed.aliasTitle, plan.normalizedQuery)
+                        || LibrarySearchIndex.matchesQuery(indexed.aliasArtist, plan.normalizedQuery)
+                        || LibrarySearchIndex.matchesQuery(indexed.aliasAlbum, plan.normalizedQuery)) {
+                    return true;
+                }
+            }
+        }
+
+        Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+        String[] snap = handles != null ? handles.attributeSnapshot(attrs) : null;
+        String rawName = snap != null && !isBlank(snap[0]) ? snap[0] : invokeString(attributesGetNameMethod, attrs);
+        String rawArtist = snap != null && !isBlank(snap[1]) ? snap[1] : invokeString(attributesGetArtistNameMethod, attrs);
+        String rawAlbum = snap != null && !isBlank(snap[2]) ? snap[2] : invokeString(attributesGetAlbumNameMethod, attrs);
+
+        if (LibrarySearchIndex.matchesQuery(rawName, plan.normalizedQuery)
+                || LibrarySearchIndex.matchesQuery(rawArtist, plan.normalizedQuery)
+                || LibrarySearchIndex.matchesQuery(rawAlbum, plan.normalizedQuery)) {
+            return true;
+        }
+        String normName = LibrarySearchIndex.normalizeSearchText(rawName);
+        String normArtist = LibrarySearchIndex.normalizeSearchText(rawArtist);
+        String normAlbum = LibrarySearchIndex.normalizeSearchText(rawAlbum);
+        if (!normName.isEmpty() && (plan.matchedRawTitles.contains(normName) || plan.matchedRawAlbums.contains(normName) || plan.matchedRawArtists.contains(normName))) {
+            return true;
+        }
+        if (!normArtist.isEmpty() && plan.matchedRawArtists.contains(normArtist)) {
+            return true;
+        }
+        return !normAlbum.isEmpty() && plan.matchedRawAlbums.contains(normAlbum);
+    }
+
+    private String buildEntityDedupKey(Object entity, BridgeHandles handles) {
+        if (handles != null) {
+            String mediaId = resolveEntityMediaId(handles, entity);
+            if (mediaId != null) {
+                return "id:" + mediaId;
+            }
+        }
+        if (mediaEntityGetPersistentIdMethod != null) {
+            Object pidObj = invokeSafe(mediaEntityGetPersistentIdMethod, entity);
+            if (pidObj instanceof Long && ((Long) pidObj).longValue() > 0L) {
+                return "pid:" + pidObj;
+            }
+        }
+        Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+        String name = invokeString(attributesGetNameMethod, attrs);
+        String artist = invokeString(attributesGetArtistNameMethod, attrs);
+        String album = invokeString(attributesGetAlbumNameMethod, attrs);
+        String type = invokeString(mediaEntityGetTypeMethod, entity);
+        return "raw:" + (type == null ? "" : type) + "|" + (name == null ? "" : name) + "|" + (artist == null ? "" : artist) + "|" + (album == null ? "" : album);
+    }
+
+    private static final class SectionAccessor {
+        final String name;
+        final Method getter;
+        final Method setter;
+
+        SectionAccessor(String name, Method getter, Method setter) {
+            this.name = name;
+            this.getter = getter;
+            this.setter = setter;
+        }
+    }
+
+    private static final class PendingExtraSearch {
+        final long createdAtMs;
+        final LibrarySearchIndex.QueryPlan plan;
+        final List<Object> extraVectors;
+
+        PendingExtraSearch(long createdAtMs, LibrarySearchIndex.QueryPlan plan, List<Object> extraVectors) {
+            this.createdAtMs = createdAtMs;
+            this.plan = plan;
+            this.extraVectors = extraVectors;
+        }
+    }
+
+    private static final class IdentityKey {
+        final Object obj;
+
+        IdentityKey(Object obj) {
+            this.obj = obj;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof IdentityKey && ((IdentityKey) other).obj == obj;
+        }
+
+        @Override
+        public int hashCode() {
+            return System.identityHashCode(obj);
         }
     }
 
@@ -2617,6 +3628,15 @@ final class TitleScopeHooks {
         final ConcurrentHashMap<?, ?> storeOriginalArtistMap;
         final ConcurrentHashMap<?, ?> storeSharedOriginalArtistMap;
         final ConcurrentHashMap<?, ?> storeOriginalLanguageMap;
+        final ConcurrentHashMap<?, ?> storeAccountMetadataMap;
+        final Map<?, ?> originalCacheMemoryMap;
+        final Field accountTitleField;
+        final Field accountArtistField;
+        final Object attributeSnapshotsInstance;
+        final Method attributeSnapshotsGetMethod;
+        final Field snapshotNameField;
+        final Field snapshotArtistField;
+        final Field snapshotAlbumField;
 
         final Object priorityActivePage;
         final Object priorityVisible;
@@ -2655,6 +3675,15 @@ final class TitleScopeHooks {
                 ConcurrentHashMap<?, ?> storeOriginalArtistMap,
                 ConcurrentHashMap<?, ?> storeSharedOriginalArtistMap,
                 ConcurrentHashMap<?, ?> storeOriginalLanguageMap,
+                ConcurrentHashMap<?, ?> storeAccountMetadataMap,
+                Map<?, ?> originalCacheMemoryMap,
+                Field accountTitleField,
+                Field accountArtistField,
+                Object attributeSnapshotsInstance,
+                Method attributeSnapshotsGetMethod,
+                Field snapshotNameField,
+                Field snapshotArtistField,
+                Field snapshotAlbumField,
                 Object priorityActivePage,
                 Object priorityVisible,
                 Object modeOriginalFirst,
@@ -2691,6 +3720,15 @@ final class TitleScopeHooks {
             this.storeOriginalArtistMap = storeOriginalArtistMap;
             this.storeSharedOriginalArtistMap = storeSharedOriginalArtistMap;
             this.storeOriginalLanguageMap = storeOriginalLanguageMap;
+            this.storeAccountMetadataMap = storeAccountMetadataMap;
+            this.originalCacheMemoryMap = originalCacheMemoryMap;
+            this.accountTitleField = accountTitleField;
+            this.accountArtistField = accountArtistField;
+            this.attributeSnapshotsInstance = attributeSnapshotsInstance;
+            this.attributeSnapshotsGetMethod = attributeSnapshotsGetMethod;
+            this.snapshotNameField = snapshotNameField;
+            this.snapshotArtistField = snapshotArtistField;
+            this.snapshotAlbumField = snapshotAlbumField;
             this.priorityActivePage = priorityActivePage;
             this.priorityVisible = priorityVisible;
             this.modeOriginalFirst = modeOriginalFirst;
@@ -2758,6 +3796,38 @@ final class TitleScopeHooks {
                 Class<?> kindCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_ENTITY_KIND);
                 Class<?> entityTypeCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LOCALIZED_ENTITY_TYPE);
 
+                Object resolverObj = AmppReflect.getFieldFast(
+                        AmppReflect.findFieldInHierarchy(bridgeCls, "catalogResolver"), bridge);
+                Object persistentOriginalCacheObj = resolverObj != null
+                        ? AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(resolverObj.getClass(), "persistentOriginalCache"), resolverObj)
+                        : null;
+                Object memCacheObj = persistentOriginalCacheObj != null
+                        ? AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(persistentOriginalCacheObj.getClass(), "memoryCache"), persistentOriginalCacheObj)
+                        : null;
+                Map<?, ?> origCacheMemMap = memCacheObj instanceof Map<?, ?> ? (Map<?, ?>) memCacheObj : null;
+
+                Class<?> accountMetaCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ACCOUNT_METADATA);
+                Field accTitleF = accountMetaCls != null ? AmppReflect.findFieldInHierarchy(accountMetaCls, "title") : null;
+                Field accArtistF = accountMetaCls != null ? AmppReflect.findFieldInHierarchy(accountMetaCls, "artist") : null;
+
+                Class<?> snapshotsCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ATTR_SNAPSHOTS);
+                Object snapshotsInst = snapshotsCls != null
+                        ? AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(snapshotsCls, "INSTANCE"), null)
+                        : null;
+                Method snapshotsGetM = snapshotsCls != null
+                        ? AmppReflect.findMethodInHierarchy(snapshotsCls, "get", 1)
+                        : null;
+                Class<?> snapshotCls = snapshotsGetM != null ? snapshotsGetM.getReturnType() : null;
+                Field snapNameF = (snapshotCls != null && snapshotCls != Object.class)
+                        ? AmppReflect.findFieldInHierarchy(snapshotCls, "name")
+                        : null;
+                Field snapArtistF = (snapshotCls != null && snapshotCls != Object.class)
+                        ? AmppReflect.findFieldInHierarchy(snapshotCls, "artistName")
+                        : null;
+                Field snapAlbumF = (snapshotCls != null && snapshotCls != Object.class)
+                        ? AmppReflect.findFieldInHierarchy(snapshotCls, "albumName")
+                        : null;
+
                 return new BridgeHandles(
                         resCoord,
                         mediaCoord,
@@ -2788,6 +3858,15 @@ final class TitleScopeHooks {
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalArtistOverrides"), store)),
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "sharedOriginalArtistOverrides"), store)),
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalLanguageByArtistKey"), store)),
+                        asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "accountMetadataValues"), store)),
+                        origCacheMemMap,
+                        accTitleF,
+                        accArtistF,
+                        snapshotsInst,
+                        snapshotsGetM,
+                        snapNameF,
+                        snapArtistF,
+                        snapAlbumF,
                         AmppReflect.enumConstant(prioCls, "ACTIVE_PAGE"),
                         AmppReflect.enumConstant(prioCls, "VISIBLE"),
                         AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST"),
@@ -2803,6 +3882,39 @@ final class TitleScopeHooks {
 
         private static ConcurrentHashMap<?, ?> asConcurrentMap(Object obj) {
             return obj instanceof ConcurrentHashMap<?, ?> ? (ConcurrentHashMap<?, ?>) obj : null;
+        }
+
+        String[] accountMetadata(String mediaId) {
+            if (storeAccountMetadataMap == null || mediaId == null || accountTitleField == null || accountArtistField == null) {
+                return null;
+            }
+            Object meta = storeAccountMetadataMap.get(mediaId);
+            if (meta == null) {
+                return null;
+            }
+            String title = AmppReflect.getStringFieldFast(accountTitleField, meta);
+            String artist = AmppReflect.getStringFieldFast(accountArtistField, meta);
+            if (isBlank(title) && isBlank(artist)) {
+                return null;
+            }
+            return new String[]{title, artist};
+        }
+
+        String[] attributeSnapshot(Object attrs) {
+            if (attributeSnapshotsInstance == null || attributeSnapshotsGetMethod == null || attrs == null) {
+                return null;
+            }
+            Object snap = invokeSafe(attributeSnapshotsGetMethod, attributeSnapshotsInstance, attrs);
+            if (snap == null) {
+                return null;
+            }
+            String name = AmppReflect.getStringFieldFast(snapshotNameField, snap);
+            String artist = AmppReflect.getStringFieldFast(snapshotArtistField, snap);
+            String album = AmppReflect.getStringFieldFast(snapshotAlbumField, snap);
+            if (isBlank(name) && isBlank(artist) && isBlank(album)) {
+                return null;
+            }
+            return new String[]{name, artist, album};
         }
 
         String contentItemMediaId(Object item) {
