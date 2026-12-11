@@ -143,8 +143,8 @@ final class ScopeSettingsView {
         );
         contentColumn.addView(filterCard);
 
-        // Section 3: Album page optimization
-        addSectionHeader(uiContext, contentColumn, "专辑页优化", sectionColor);
+        // Section 3: Page auto-correction optimization
+        addSectionHeader(uiContext, contentColumn, "页面自动修正优化", sectionColor);
         LinearLayout albumCard = createCard(uiContext, cardColor);
         addSwitchRow(
                 uiContext,
@@ -155,6 +155,17 @@ final class ScopeSettingsView {
                 titleColor,
                 summaryColor,
                 checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeAlbumPage(checked))
+        );
+        addDivider(uiContext, albumCard, dividerColor);
+        addSwitchRow(
+                uiContext,
+                albumCard,
+                "优化资料库歌曲列表自动修正",
+                "进入资料库-歌曲（含已下载歌曲）等列表页时，仅对当前屏幕可见曲目触发原地区解析并即时刷新显示",
+                configRef.get().optimizeLibrarySongs,
+                titleColor,
+                summaryColor,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeLibrarySongs(checked))
         );
         contentColumn.addView(albumCard);
 
@@ -167,13 +178,15 @@ final class ScopeSettingsView {
                 "说明：语言白名单、罗马音过滤与缓存过滤即时生效（若列表已渲染，切换页面或重进生效）。"
                         + "本插件配合 AM++“歌曲名显示修正 -> 歌曲原地区”模式使用。\n"
                         + "宿主版本：" + runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")"
-                        + " · 专辑桥接：" + (hooks.isBridgeReady() ? "已就绪" : "待初始化") + "\n"
+                        + " · 桥接状态：" + (hooks.isBridgeReady() ? "已就绪" : "待初始化") + "\n"
                         + "已挂载 Hook：" + hooks.getInstalledHookCount()
                         + "（语言:" + hooks.getLangHookCount()
                         + " · 缓存/艺人:" + hooks.getCacheHookCount()
-                        + " · 专辑:" + hooks.getAlbumHookCount() + "）\n"
+                        + " · 专辑:" + hooks.getAlbumHookCount()
+                        + " · 资料库:" + hooks.getLibraryHookCount() + "）\n"
                         + "本次运行统计：拦截非白名单 " + hooks.getBlockedCount()
-                        + " 次 · 专辑优化触发 " + hooks.getAlbumTriggerCount() + " 次"
+                        + " 次 · 专辑触发 " + hooks.getAlbumTriggerCount()
+                        + " 次 · 资料库刷新 " + hooks.getLibraryTriggerCount() + " 次"
         );
         contentColumn.addView(footer);
 

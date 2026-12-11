@@ -23,6 +23,7 @@ public final class ScopeConfig {
     public final boolean romajiOnly;
     public final boolean filterCachedAliases;
     public final boolean optimizeAlbumPage;
+    public final boolean optimizeLibrarySongs;
 
     public ScopeConfig(
             boolean allowJapanese,
@@ -31,7 +32,8 @@ public final class ScopeConfig {
             boolean allowOtherNonLatin,
             boolean romajiOnly,
             boolean filterCachedAliases,
-            boolean optimizeAlbumPage
+            boolean optimizeAlbumPage,
+            boolean optimizeLibrarySongs
     ) {
         this.allowJapanese = allowJapanese;
         this.allowKorean = allowKorean;
@@ -40,38 +42,43 @@ public final class ScopeConfig {
         this.romajiOnly = romajiOnly;
         this.filterCachedAliases = filterCachedAliases;
         this.optimizeAlbumPage = optimizeAlbumPage;
+        this.optimizeLibrarySongs = optimizeLibrarySongs;
     }
 
     public static ScopeConfig defaults() {
-        return new ScopeConfig(true, false, false, false, true, true, true);
+        return new ScopeConfig(true, false, false, false, true, true, true, true);
     }
 
     public ScopeConfig withAllowJapanese(boolean value) {
-        return new ScopeConfig(value, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage);
+        return new ScopeConfig(value, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowKorean(boolean value) {
-        return new ScopeConfig(allowJapanese, value, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage);
+        return new ScopeConfig(allowJapanese, value, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowChinese(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage);
+        return new ScopeConfig(allowJapanese, allowKorean, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowOtherNonLatin(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, romajiOnly, filterCachedAliases, optimizeAlbumPage);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withRomajiOnly(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withFilterCachedAliases(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withOptimizeAlbumPage(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, value);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, value, optimizeLibrarySongs);
+    }
+
+    public ScopeConfig withOptimizeLibrarySongs(boolean value) {
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, value);
     }
 
     /**
@@ -208,6 +215,7 @@ public final class ScopeConfig {
             json.put("romajiOnly", romajiOnly);
             json.put("filterCachedAliases", filterCachedAliases);
             json.put("optimizeAlbumPage", optimizeAlbumPage);
+            json.put("optimizeLibrarySongs", optimizeLibrarySongs);
         } catch (Exception ignored) {
         }
         return json;
@@ -225,7 +233,8 @@ public final class ScopeConfig {
                 json.optBoolean("allowOtherNonLatin", def.allowOtherNonLatin),
                 json.optBoolean("romajiOnly", def.romajiOnly),
                 json.optBoolean("filterCachedAliases", def.filterCachedAliases),
-                json.optBoolean("optimizeAlbumPage", def.optimizeAlbumPage)
+                json.optBoolean("optimizeAlbumPage", def.optimizeAlbumPage),
+                json.optBoolean("optimizeLibrarySongs", def.optimizeLibrarySongs)
         );
     }
 

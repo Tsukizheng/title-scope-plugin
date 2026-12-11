@@ -2,6 +2,9 @@ package dev.amenhancer.plugin.titlescope;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 
 import dev.amenhancer.plugin.api.AmppPlugin;
 import dev.amenhancer.plugin.api.PluginCall;
@@ -14,11 +17,13 @@ import dev.amenhancer.plugin.api.PluginRegistration;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,8 +35,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Installs AM++ internal metadata hooks using ONLY low-frequency policy/source boundaries
- * and collection2 album ViewModel observers.
+ * Installs AM++ internal metadata hooks using ONLY low-frequency policy/source boundaries,
+ * collection2 album ViewModel observers, and LibraryDetailsPageFragment visible-row scans.
  *
  * <p>Design invariants to guarantee zero main-thread lag and zero state-machine loops:
  * <ul>
@@ -62,12 +67,14 @@ final class TitleScopeHooks {
             "io.github.proify.lyricon.amprovider.xposed.AppleMetadataOverrideApplicationCoordinator";
     private static final String CLS_LIBRARY_SURFACE_HOOKS =
             "io.github.proify.lyricon.amprovider.xposed.AppleLibrarySurfaceHooks";
+    private static final String CLS_REG_COORDINATOR =
+            "io.github.proify.lyricon.amprovider.xposed.AppleInAppMetadataRegistrationCoordinator";
     private static final String CLS_ORIGINAL_RESOLUTION_MODE =
             "io.github.proify.lyricon.amprovider.xposed.InAppOriginalResolutionMode";
     private static final String CLS_LIBRARY_ENTITY_KIND =
             "io.github.proify.lyricon.amprovider.xposed.InAppLibraryEntityKind";
 
-    // Apple Music host classes (7.1.0-1629 collection2 + MediaApi models)
+    // Apple Music host classes (7.1.0-1629 collection2 + MediaApi models + LibraryDetailsPageFragment)
     private static final String CLS_COLLECTION2_BASE_VM =
             "com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel";
     private static final String CLS_MEDIA_ENTITY =
@@ -76,13 +83,41 @@ final class TitleScopeHooks {
             "com.apple.android.music.mediaapi.models.internals.Relationship";
     private static final String CLS_MEDIA_ATTRIBUTES =
             "com.apple.android.music.mediaapi.models.internals.Attributes";
+    private static final String CLS_LIBRARY_DETAILS_PAGE_FRAGMENT =
+            "com.apple.android.music.library.fragments.LibraryDetailsPageFragment";
+    private static final String CLS_SAFE_RECYCLER_VIEW =
+            "com.apple.android.music.common.recyclerview.SafeRecyclerView";
+    private static final String CLS_VIEW_DATA_BINDING =
+            "androidx.databinding.ViewDataBinding";
+    private static final String CLS_COLLECTION_ITEM_VIEW =
+            "com.apple.android.music.model.CollectionItemView";
+    private static final String CLS_BASE_CONTENT_ITEM =
+            "com.apple.android.music.model.BaseContentItem";
+    private static final String CLS_BASE_PLAYBACK_ITEM =
+            "com.apple.android.music.model.BasePlaybackItem";
+    private static final String CLS_MODEL_SONG =
+            "com.apple.android.music.model.Song";
+    private static final String CLS_MODEL_ALBUM =
+            "com.apple.android.music.model.Album";
+    private static final String CLS_MODEL_ARTIST_ITEM =
+            "com.apple.android.music.model.ArtistCollectionItem";
+    private static final String CLS_MODEL_MUSIC_VIDEO =
+            "com.apple.android.music.model.MusicVideo";
 
     private static final long REFRESH_DEBOUNCE_MS = 200L;
-    private static final int MAX_BRIDGE_CAPTURE_ATTEMPTS = 5;
+    private static final int MAX_BRIDGE_CAPTURE_ATTEMPTS = 8;
+    private static final long LIBRARY_SCAN_DEBOUNCE_MS = 160L;
+    private static final long LIBRARY_SCAN_MAX_WAIT_MS = 450L;
+    private static final long LIBRARY_REBIND_DEBOUNCE_MS = 120L;
+    private static final int MAX_LIBRARY_VISIBLE_CHILDREN = 32;
+    private static final int MAX_LIBRARY_BATCH_IDS = 24;
+    private static final int MAX_LIBRARY_BRIDGE_RETRIES = 3;
+    private static final Object NO_BINDING_ITEM_FIELD = new Object();
 
     private final PluginContext context;
     private final AtomicReference<ScopeConfig> configRef;
     private final List<PluginRegistration> registrations = new ArrayList<>();
+    private final Handler fallbackMainHandler = new Handler(Looper.getMainLooper());
 
     // Pre-cached Alias fields
     private Field aliasLanguageField;
@@ -105,11 +140,36 @@ final class TitleScopeHooks {
     private Method attributesSetArtistNameMethod;
     private Method attributesSetAlbumNameMethod;
 
+    // Pre-cached host class handles (7.1.0-1629 LibraryDetailsPageFragment + ViewDataBinding + Song)
+    private Field libFragRecyclerField;
+    private Method libFragRefreshAdapterMethod;
+    private Class<?> viewDataBindingCls;
+    private Method vdbGetBindingMethod;
+    private Method vdbInvalidateAllMethod;
+    private Method vdbExecutePendingMethod;
+    private Class<?> collectionItemViewCls;
+    private Class<?> modelSongCls;
+    private Class<?> modelAlbumCls;
+    private Class<?> modelArtistItemCls;
+    private Class<?> modelMusicVideoCls;
+    private Method itemGetSubscriptionStoreIdMethod;
+    private Method itemGetIdMethod;
+    private Method itemGetAssetAdamIdMethod;
+    private Method itemGetReportingAdamIdMethod;
+    private Method itemSetTitleMethod;
+    private Method itemSetArtistNameMethod;
+    private Method itemSetCollectionNameMethod;
+    private Method itemSetSubTitleMethod;
+    private Method itemNotifyChangeMethod;
+    private Field songSubTitleField;
+    private final ConcurrentHashMap<Class<?>, Object> bindingItemFieldCache = new ConcurrentHashMap<>();
+
     // Pre-cached AM++ host-container fields for one-time bridge capture
     private Field appCoordResolutionCoordField;
     private Field appCoordLibraryHooksField;
     private Field resolutionCoordHostField;
     private Field libraryHooksHostField;
+    private Field regCoordResolutionCoordField;
 
     // Self-closing one-time bridge capture
     private final Object bridgeLock = new Object();
@@ -118,6 +178,7 @@ final class TitleScopeHooks {
     private final AtomicInteger bridgeCaptureAttempts = new AtomicInteger(0);
     private final AtomicReference<PluginRegistration> libCaptureReg = new AtomicReference<>(null);
     private final AtomicReference<PluginRegistration> schedCaptureReg = new AtomicReference<>(null);
+    private final AtomicReference<PluginRegistration> regCaptureReg = new AtomicReference<>(null);
 
     // Apple Music 7.1.0 collection2 album tracking
     private final Map<Object, Collection2AlbumSession> collection2SessionsByVm =
@@ -126,12 +187,20 @@ final class TitleScopeHooks {
             new ConcurrentHashMap<>();
     private final Set<String> loggedNoBridgeWarning = ConcurrentHashMap.newKeySet();
 
+    // Apple Music 7.1.0 LibraryDetailsPageFragment (资料库 - 歌曲 等) tracking
+    private final Map<Object, LibraryDetailsSession> librarySessionsByFragment =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<String, WeakReference<LibraryDetailsSession>> librarySessionByMediaId =
+            new ConcurrentHashMap<>();
+
     // Diagnostics counters
     private volatile int langHookCount = 0;
     private volatile int cacheHookCount = 0;
     private volatile int albumHookCount = 0;
+    private volatile int libraryHookCount = 0;
     private final AtomicLong blockedCount = new AtomicLong(0L);
     private final AtomicLong albumTriggerCount = new AtomicLong(0L);
+    private final AtomicLong libraryTriggerCount = new AtomicLong(0L);
 
     TitleScopeHooks(PluginContext context, AtomicReference<ScopeConfig> configRef) {
         this.context = context;
@@ -139,7 +208,7 @@ final class TitleScopeHooks {
     }
 
     int getInstalledHookCount() {
-        return langHookCount + cacheHookCount + albumHookCount;
+        return langHookCount + cacheHookCount + albumHookCount + libraryHookCount;
     }
 
     int getLangHookCount() {
@@ -154,12 +223,20 @@ final class TitleScopeHooks {
         return albumHookCount;
     }
 
+    int getLibraryHookCount() {
+        return libraryHookCount;
+    }
+
     long getBlockedCount() {
         return blockedCount.get();
     }
 
     long getAlbumTriggerCount() {
         return albumTriggerCount.get();
+    }
+
+    long getLibraryTriggerCount() {
+        return libraryTriggerCount.get();
     }
 
     boolean isBridgeReady() {
@@ -171,6 +248,17 @@ final class TitleScopeHooks {
         if (handles != null) {
             purgeLockFreeStoreMaps(handles, configRef.get());
         }
+        synchronized (librarySessionsByFragment) {
+            for (LibraryDetailsSession session : librarySessionsByFragment.values()) {
+                if (session != null && !session.destroyed) {
+                    session.scheduledMediaIds.clear();
+                    session.lastAppliedSignatureByBinding.clear();
+                    session.lastAppliedSignatureByMediaId.clear();
+                    session.lastAppliedSignatureByItem.clear();
+                    session.pendingRebindMediaIds.clear();
+                }
+            }
+        }
     }
 
     void installAll() {
@@ -181,18 +269,29 @@ final class TitleScopeHooks {
         installScopePolicyHooks(amppLoader);
         installSelfClosingBridgeCapture(amppLoader);
         installCollection2AlbumHooks(amppLoader, hostLoader);
+        installLibraryDetailsHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.0 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.2 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
-                        + ", album=" + albumHookCount + ")",
+                        + ", album=" + albumHookCount
+                        + ", lib=" + libraryHookCount + ")",
                 null
         );
     }
 
     void closeAll() {
         closeCaptureRegistrations();
+        List<LibraryDetailsSession> activeLibrarySessions = new ArrayList<>();
+        synchronized (librarySessionsByFragment) {
+            activeLibrarySessions.addAll(librarySessionsByFragment.values());
+            librarySessionsByFragment.clear();
+        }
+        for (LibraryDetailsSession session : activeLibrarySessions) {
+            detachSessionInternal(session);
+        }
+        librarySessionByMediaId.clear();
         for (int i = registrations.size() - 1; i >= 0; i--) {
             try {
                 registrations.get(i).close();
@@ -202,6 +301,7 @@ final class TitleScopeHooks {
         registrations.clear();
         collection2SessionsByVm.clear();
         collection2SessionByMediaId.clear();
+        bindingItemFieldCache.clear();
         bridgeHandles = null;
         bridgeCaptured = false;
     }
@@ -229,6 +329,11 @@ final class TitleScopeHooks {
         Class<?> libHooksCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_SURFACE_HOOKS);
         if (libHooksCls != null) {
             libraryHooksHostField = AmppReflect.findFieldInHierarchy(libHooksCls, "host");
+        }
+
+        Class<?> regCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_REG_COORDINATOR);
+        if (regCoordCls != null) {
+            regCoordResolutionCoordField = AmppReflect.findFieldInHierarchy(regCoordCls, "resolutionCoordinator");
         }
 
         Class<?> baseVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION2_BASE_VM);
@@ -259,6 +364,120 @@ final class TitleScopeHooks {
             attributesSetArtistNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setArtistName", 1);
             attributesSetAlbumNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setAlbumName", 1);
         }
+
+        Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
+        if (libFragCls != null) {
+            libFragRecyclerField = findRecyclerFieldOnFragment(libFragCls);
+            libFragRefreshAdapterMethod = AmppReflect.findMethodInHierarchy(libFragCls, "refreshAdapter", 1);
+        }
+
+        viewDataBindingCls = AmppReflect.loadClassOrNull(hostLoader, CLS_VIEW_DATA_BINDING);
+        if (viewDataBindingCls != null) {
+            vdbGetBindingMethod = findViewDataBindingGetter(viewDataBindingCls);
+            vdbInvalidateAllMethod = findViewDataBindingInvalidateAll(viewDataBindingCls);
+            vdbExecutePendingMethod = findViewDataBindingExecutePending(viewDataBindingCls);
+        }
+
+        collectionItemViewCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION_ITEM_VIEW);
+        Class<?> baseContentItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_CONTENT_ITEM);
+        Class<?> basePlaybackItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_PLAYBACK_ITEM);
+        modelSongCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_SONG);
+        modelAlbumCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ALBUM);
+        modelArtistItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ARTIST_ITEM);
+        modelMusicVideoCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_MUSIC_VIDEO);
+
+        if (basePlaybackItemCls != null) {
+            itemGetSubscriptionStoreIdMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "getSubscriptionStoreId", 0);
+            itemSetCollectionNameMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "setCollectionName", 1);
+        }
+        if (baseContentItemCls != null) {
+            itemGetIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getId", 0);
+            itemGetAssetAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getAssetAdamId", 0);
+            itemGetReportingAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getReportingAdamId", 0);
+            itemSetTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setTitle", 1);
+            itemSetArtistNameMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setArtistName", 1);
+            itemSetSubTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setSubTitle", 1);
+            itemNotifyChangeMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "notifyChange", 0);
+        }
+        if (itemSetSubTitleMethod == null && collectionItemViewCls != null) {
+            itemSetSubTitleMethod = AmppReflect.findMethodInHierarchy(collectionItemViewCls, "setSubTitle", 1);
+        }
+        if (modelSongCls != null) {
+            songSubTitleField = AmppReflect.findFieldInHierarchy(modelSongCls, "subTitle");
+        }
+    }
+
+    private static Field findRecyclerFieldOnFragment(Class<?> fragmentCls) {
+        Field fallback = null;
+        Class<?> current = fragmentCls;
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                Class<?> type = f.getType();
+                String typeName = type.getName();
+                if (CLS_SAFE_RECYCLER_VIEW.equals(typeName)) {
+                    f.setAccessible(true);
+                    return f;
+                }
+                if (fallback == null
+                        && ViewGroup.class.isAssignableFrom(type)
+                        && (typeName.endsWith("RecyclerView") || "L".equals(f.getName()))) {
+                    f.setAccessible(true);
+                    fallback = f;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return fallback;
+    }
+
+    private static Method findViewDataBindingGetter(Class<?> vdbCls) {
+        Method direct = AmppReflect.findMethod(vdbCls, "getBinding", 1);
+        if (direct != null && Modifier.isStatic(direct.getModifiers())) {
+            Class<?>[] p = direct.getParameterTypes();
+            if (p.length == 1 && View.class.isAssignableFrom(p[0]) && vdbCls.isAssignableFrom(direct.getReturnType())) {
+                return direct;
+            }
+        }
+        for (Method m : vdbCls.getDeclaredMethods()) {
+            if (!Modifier.isStatic(m.getModifiers()) || m.isBridge() || m.isSynthetic()) {
+                continue;
+            }
+            Class<?>[] p = m.getParameterTypes();
+            if (p.length == 1 && p[0] == View.class && m.getReturnType() == vdbCls) {
+                m.setAccessible(true);
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Method findViewDataBindingInvalidateAll(Class<?> vdbCls) {
+        Method direct = AmppReflect.findMethod(vdbCls, "invalidateAll", 0);
+        if (direct != null && direct.getReturnType() == void.class) {
+            return direct;
+        }
+        Method obf = AmppReflect.findMethod(vdbCls, "w", 0);
+        if (obf != null && obf.getReturnType() == void.class && Modifier.isAbstract(obf.getModifiers())) {
+            return obf;
+        }
+        return null;
+    }
+
+    private static Method findViewDataBindingExecutePending(Class<?> vdbCls) {
+        Method direct = AmppReflect.findMethod(vdbCls, "executePendingBindings", 0);
+        if (direct != null && direct.getReturnType() == void.class) {
+            return direct;
+        }
+        Method obf = AmppReflect.findMethod(vdbCls, "n", 0);
+        if (obf != null && obf.getReturnType() == void.class
+                && Modifier.isPublic(obf.getModifiers())
+                && Modifier.isFinal(obf.getModifiers())) {
+            return obf;
+        }
+        return null;
     }
 
     private boolean registerHook(Method method, PluginHook hook) {
@@ -472,6 +691,36 @@ final class TitleScopeHooks {
                 cacheHookCount++;
             }
         }
+
+        Class<?> regCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_REG_COORDINATOR);
+        if (regCoordCls != null) {
+            Method regPlaybackMethod = AmppReflect.findMethod(regCoordCls, "registerPlaybackItem", 4);
+            if (regPlaybackMethod != null) {
+                PluginRegistration reg = context.getHooks().observe(regPlaybackMethod, new PluginObserver() {
+                    @Override
+                    public void before(PluginObservation call) {
+                        try {
+                            if (bridgeCaptured) {
+                                closeCaptureRegistrations();
+                                return;
+                            }
+                            Object receiver = call.getReceiver();
+                            if (receiver == null) {
+                                return;
+                            }
+                            Object resCoord = AmppReflect.getFieldFast(regCoordResolutionCoordField, receiver);
+                            if (resCoord != null) {
+                                tryCaptureBridge(resCoord, false);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+                regCaptureReg.set(reg);
+                registrations.add(reg);
+                cacheHookCount++;
+            }
+        }
     }
 
     private void tryCaptureBridge(Object receiver, boolean fromLibraryHooks) {
@@ -507,6 +756,13 @@ final class TitleScopeHooks {
         if (r2 != null) {
             try {
                 r2.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        PluginRegistration r3 = regCaptureReg.getAndSet(null);
+        if (r3 != null) {
+            try {
+                r3.close();
             } catch (Throwable ignored) {
             }
         }
@@ -610,7 +866,9 @@ final class TitleScopeHooks {
                                     }
                                 }
                             }
-                            if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
+                            ScopeConfig currentCfg = configRef.get();
+                            if (call.getThrowable() != null
+                                    || (!currentCfg.optimizeAlbumPage && !currentCfg.optimizeLibrarySongs)) {
                                 return;
                             }
                             Object[] args = call.getArguments();
@@ -782,13 +1040,26 @@ final class TitleScopeHooks {
     }
 
     private void onOriginalOverrideApplied(String mediaId, Object alias) {
+        BridgeHandles handles = bridgeHandles;
+        if (handles == null) {
+            return;
+        }
+        ScopeConfig cfg = configRef.get();
+        if (cfg.optimizeAlbumPage) {
+            onCollection2OriginalOverrideApplied(handles, mediaId, alias);
+        }
+        if (cfg.optimizeLibrarySongs) {
+            onLibraryOriginalOverrideApplied(handles, cfg, mediaId, alias);
+        }
+    }
+
+    private void onCollection2OriginalOverrideApplied(BridgeHandles handles, String mediaId, Object alias) {
         WeakReference<Collection2AlbumSession> sessionRef = collection2SessionByMediaId.get(mediaId);
         if (sessionRef == null) {
             return;
         }
         Collection2AlbumSession session = sessionRef.get();
-        BridgeHandles handles = bridgeHandles;
-        if (session == null || handles == null) {
+        if (session == null) {
             return;
         }
         Object vm = session.viewModelRef.get();
@@ -825,6 +1096,577 @@ final class TitleScopeHooks {
                 albumTriggerCount.incrementAndGet();
                 handles.ensureOverride(session.albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Apple Music 7.1.0-1629 Library Details (资料库 - 歌曲 等) Optimization
+    // -------------------------------------------------------------------------
+
+    private void installLibraryDetailsHooks(ClassLoader hostLoader) {
+        Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
+        if (libFragCls == null) {
+            context.log("LibraryDetailsPageFragment not found", null);
+            return;
+        }
+
+        Method onResumeMethod = AmppReflect.findMethodInHierarchy(libFragCls, "onResume", 0);
+        if (onResumeMethod != null && registerObserve(onResumeMethod, new PluginObserver() {
+            @Override
+            public void after(PluginObservation call) {
+                try {
+                    if (call.getThrowable() != null || !configRef.get().optimizeLibrarySongs) {
+                        return;
+                    }
+                    final Object fragment = call.getReceiver();
+                    if (fragment == null) {
+                        return;
+                    }
+                    getMainHandler().postDelayed(() -> {
+                        try {
+                            if (configRef.get().optimizeLibrarySongs) {
+                                attachAndTriggerLibraryScan(fragment);
+                            }
+                        } catch (Throwable err) {
+                            context.log("library onResume scan error", err);
+                        }
+                    }, LIBRARY_REBIND_DEBOUNCE_MS);
+                } catch (Throwable err) {
+                    context.log("library onResume observe error", err);
+                }
+            }
+        })) {
+            libraryHookCount++;
+        }
+
+        Method onDestroyViewMethod = AmppReflect.findMethodInHierarchy(libFragCls, "onDestroyView", 0);
+        if (onDestroyViewMethod != null && registerObserve(onDestroyViewMethod, new PluginObserver() {
+            @Override
+            public void before(PluginObservation call) {
+                try {
+                    Object fragment = call.getReceiver();
+                    if (fragment != null) {
+                        detachLibrarySession(fragment);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        })) {
+            libraryHookCount++;
+        }
+    }
+
+    private Handler getMainHandler() {
+        BridgeHandles handles = bridgeHandles;
+        if (handles != null && handles.mainHandler != null) {
+            return handles.mainHandler;
+        }
+        return fallbackMainHandler;
+    }
+
+    private void attachAndTriggerLibraryScan(Object fragment) {
+        if (fragment == null || libFragRecyclerField == null) {
+            return;
+        }
+        Object rvObj = AmppReflect.getFieldFast(libFragRecyclerField, fragment);
+        if (!(rvObj instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup recyclerView = (ViewGroup) rvObj;
+
+        LibraryDetailsSession existing = librarySessionsByFragment.get(fragment);
+        if (existing != null && !existing.destroyed && existing.recyclerViewRef.get() == recyclerView) {
+            requestLibraryScan(existing, false);
+            return;
+        }
+        if (existing != null) {
+            detachLibrarySession(fragment);
+        }
+
+        final LibraryDetailsSession session = new LibraryDetailsSession(fragment, recyclerView);
+        session.scanRunnable = () -> {
+            session.scanScheduled.set(false);
+            session.firstDeferredScanAtMs = 0L;
+            try {
+                scanVisibleLibraryRows(session);
+            } catch (Throwable err) {
+                context.log("library scanVisibleLibraryRows error", err);
+            }
+        };
+        session.rebindRunnable = () -> {
+            session.rebindScheduled.set(false);
+            try {
+                BridgeHandles h = bridgeHandles;
+                if (h != null) {
+                    flushLibraryRebinds(h, session);
+                }
+            } catch (Throwable err) {
+                context.log("library flushLibraryRebinds error", err);
+            }
+        };
+        session.layoutListener = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            try {
+                if (!session.destroyed && !session.isRebinding && configRef.get().optimizeLibrarySongs) {
+                    requestLibraryScan(session, false);
+                }
+            } catch (Throwable ignored) {
+            }
+        };
+        session.scrollListener = () -> {
+            try {
+                if (!session.destroyed && !session.isRebinding && configRef.get().optimizeLibrarySongs) {
+                    requestLibraryScan(session, true);
+                }
+            } catch (Throwable ignored) {
+            }
+        };
+
+        librarySessionsByFragment.put(fragment, session);
+
+        try {
+            recyclerView.addOnLayoutChangeListener(session.layoutListener);
+        } catch (Throwable ignored) {
+        }
+        try {
+            ViewTreeObserver vto = recyclerView.getViewTreeObserver();
+            if (vto != null && vto.isAlive()) {
+                vto.addOnScrollChangedListener(session.scrollListener);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        requestLibraryScan(session, false);
+    }
+
+    private void detachLibrarySession(Object fragment) {
+        LibraryDetailsSession session = librarySessionsByFragment.remove(fragment);
+        if (session == null) {
+            return;
+        }
+        detachSessionInternal(session);
+        WeakReference<LibraryDetailsSession> expectedRef = new WeakReference<>(session);
+        for (String mediaId : session.itemsByMediaId.keySet()) {
+            WeakReference<LibraryDetailsSession> cur = librarySessionByMediaId.get(mediaId);
+            if (cur != null && cur.get() == session) {
+                librarySessionByMediaId.remove(mediaId, cur);
+            }
+        }
+        // expectedRef intentionally unused beyond clarity; removed by value check above.
+        expectedRef.clear();
+    }
+
+    private void detachSessionInternal(LibraryDetailsSession session) {
+        session.destroyed = true;
+        Handler h = getMainHandler();
+        if (session.scanRunnable != null) {
+            h.removeCallbacks(session.scanRunnable);
+        }
+        if (session.rebindRunnable != null) {
+            h.removeCallbacks(session.rebindRunnable);
+        }
+        ViewGroup rv = session.recyclerViewRef.get();
+        if (rv != null) {
+            if (session.layoutListener != null) {
+                try {
+                    rv.removeOnLayoutChangeListener(session.layoutListener);
+                } catch (Throwable ignored) {
+                }
+            }
+            if (session.scrollListener != null) {
+                try {
+                    ViewTreeObserver vto = rv.getViewTreeObserver();
+                    if (vto != null && vto.isAlive()) {
+                        vto.removeOnScrollChangedListener(session.scrollListener);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void requestLibraryScan(LibraryDetailsSession session, boolean fromScroll) {
+        if (session.destroyed || session.scanRunnable == null) {
+            return;
+        }
+        Handler h = getMainHandler();
+        if (!fromScroll) {
+            if (session.scanScheduled.compareAndSet(false, true)) {
+                session.firstDeferredScanAtMs = System.currentTimeMillis();
+                h.postDelayed(session.scanRunnable, LIBRARY_SCAN_DEBOUNCE_MS);
+            }
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (session.scanScheduled.get()
+                && session.firstDeferredScanAtMs > 0L
+                && now - session.firstDeferredScanAtMs >= LIBRARY_SCAN_MAX_WAIT_MS) {
+            return;
+        }
+        if (session.scanScheduled.compareAndSet(false, true)) {
+            session.firstDeferredScanAtMs = now;
+        } else {
+            h.removeCallbacks(session.scanRunnable);
+        }
+        h.postDelayed(session.scanRunnable, LIBRARY_SCAN_DEBOUNCE_MS);
+    }
+
+    private void scanVisibleLibraryRows(final LibraryDetailsSession session) {
+        if (session.destroyed || !configRef.get().optimizeLibrarySongs) {
+            return;
+        }
+        ViewGroup rv = session.recyclerViewRef.get();
+        if (rv == null || !rv.isAttachedToWindow()) {
+            return;
+        }
+        BridgeHandles handles = bridgeHandles;
+        if (handles == null) {
+            if (session.bridgeRetryCount < MAX_LIBRARY_BRIDGE_RETRIES) {
+                session.bridgeRetryCount++;
+                getMainHandler().postDelayed(() -> {
+                    try {
+                        if (!session.destroyed && configRef.get().optimizeLibrarySongs) {
+                            requestLibraryScan(session, false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }, 400L);
+            } else if (loggedNoBridgeWarning.add("lib-no-bridge")) {
+                context.log("Library scan skipped: bridgeHandles not ready", null);
+            }
+            return;
+        }
+
+        ScopeConfig cfg = configRef.get();
+        int count = Math.min(rv.getChildCount(), MAX_LIBRARY_VISIBLE_CHILDREN);
+        List<Object> bindingsToRebind = new ArrayList<>();
+        Set<String> idsToResolve = new LinkedHashSet<>();
+        WeakReference<LibraryDetailsSession> sessionRef = new WeakReference<>(session);
+
+        for (int i = 0; i < count; i++) {
+            View child = rv.getChildAt(i);
+            Object binding = getViewDataBinding(child);
+            Object item = extractCollectionItemFromBinding(binding);
+            if (item == null || !isSupportedLibraryItem(item)) {
+                continue;
+            }
+            String mediaId = resolveContentItemCatalogMediaId(handles, item);
+            if (mediaId == null) {
+                continue;
+            }
+
+            session.itemsByMediaId.put(mediaId, new WeakReference<>(item));
+            librarySessionByMediaId.put(mediaId, sessionRef);
+
+            if (!mediaId.equals(session.registeredItems.get(item))) {
+                handles.registerPlaybackItem(mediaId, item, false, true);
+                session.registeredItems.put(item, mediaId);
+            }
+
+            Object alias = handles.effectiveAlias(mediaId);
+            if (alias != null && isAliasObjectAllowedFast(cfg, alias)) {
+                String sig = aliasSignature(alias);
+                boolean itemNeedsApply = !sig.equals(session.lastAppliedSignatureByItem.get(item));
+                boolean bindingNeedsRebind = !sig.equals(session.lastAppliedSignatureByBinding.get(binding));
+                if (itemNeedsApply) {
+                    applyAliasToLibraryItem(handles, item, alias);
+                    session.lastAppliedSignatureByItem.put(item, sig);
+                    session.lastAppliedSignatureByMediaId.put(mediaId, sig);
+                }
+                if (itemNeedsApply || bindingNeedsRebind) {
+                    session.lastAppliedSignatureByBinding.put(binding, sig);
+                    session.lastAppliedSignatureByMediaId.put(mediaId, sig);
+                    bindingsToRebind.add(binding);
+                }
+            } else if (idsToResolve.size() < MAX_LIBRARY_BATCH_IDS && session.scheduledMediaIds.add(mediaId)) {
+                idsToResolve.add(mediaId);
+            }
+        }
+
+        if (!bindingsToRebind.isEmpty()) {
+            boolean anyDirectRebound = false;
+            session.isRebinding = true;
+            try {
+                for (Object b : bindingsToRebind) {
+                    if (rebindViewDataBinding(b)) {
+                        anyDirectRebound = true;
+                    }
+                }
+            } finally {
+                session.isRebinding = false;
+            }
+            if (!anyDirectRebound) {
+                invokeSafe(libFragRefreshAdapterMethod, session.fragmentRef.get(), -1);
+            }
+            libraryTriggerCount.addAndGet(bindingsToRebind.size());
+        }
+
+        if (!idsToResolve.isEmpty()) {
+            List<String> batch = new ArrayList<>(idsToResolve);
+            handles.markVisible(batch);
+            handles.schedule(batch, handles.priorityVisible, handles.modeOriginalFirst);
+            libraryTriggerCount.incrementAndGet();
+        }
+    }
+
+    private void onLibraryOriginalOverrideApplied(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String mediaId,
+            Object alias
+    ) {
+        WeakReference<LibraryDetailsSession> ref = librarySessionByMediaId.get(mediaId);
+        if (ref == null) {
+            return;
+        }
+        LibraryDetailsSession session = ref.get();
+        if (session == null || session.destroyed) {
+            return;
+        }
+        Object effective = handles.effectiveAlias(mediaId);
+        Object targetAlias = (effective != null && isAliasObjectAllowedFast(cfg, effective)) ? effective : alias;
+        String sig = aliasSignature(targetAlias);
+        if (!sig.equals(session.lastAppliedSignatureByMediaId.get(mediaId))) {
+            session.pendingRebindMediaIds.add(mediaId);
+            scheduleLibraryRebind(handles, session, LIBRARY_REBIND_DEBOUNCE_MS);
+        }
+    }
+
+    private void scheduleLibraryRebind(
+            BridgeHandles handles,
+            LibraryDetailsSession session,
+            long delayMs
+    ) {
+        if (session.destroyed || session.rebindRunnable == null) {
+            return;
+        }
+        if (session.rebindScheduled.compareAndSet(false, true)) {
+            Handler h = (handles != null && handles.mainHandler != null) ? handles.mainHandler : fallbackMainHandler;
+            h.postDelayed(session.rebindRunnable, delayMs);
+        }
+    }
+
+    private void flushLibraryRebinds(BridgeHandles handles, LibraryDetailsSession session) {
+        if (session.destroyed || !configRef.get().optimizeLibrarySongs) {
+            session.pendingRebindMediaIds.clear();
+            return;
+        }
+        Set<String> drained = new LinkedHashSet<>();
+        Iterator<String> it = session.pendingRebindMediaIds.iterator();
+        while (it.hasNext()) {
+            String id = it.next();
+            it.remove();
+            if (id != null) {
+                drained.add(id);
+            }
+        }
+        if (drained.isEmpty()) {
+            return;
+        }
+
+        ScopeConfig cfg = configRef.get();
+        for (String id : drained) {
+            WeakReference<Object> itemRef = session.itemsByMediaId.get(id);
+            Object cachedItem = itemRef != null ? itemRef.get() : null;
+            if (cachedItem != null) {
+                Object eff = handles.effectiveAlias(id);
+                if (eff != null && isAliasObjectAllowedFast(cfg, eff)) {
+                    applyAliasToLibraryItem(handles, cachedItem, eff);
+                    String sig = aliasSignature(eff);
+                    session.lastAppliedSignatureByItem.put(cachedItem, sig);
+                    session.lastAppliedSignatureByMediaId.put(id, sig);
+                }
+            }
+        }
+
+        ViewGroup rv = session.recyclerViewRef.get();
+        if (rv == null || !rv.isAttachedToWindow()) {
+            return;
+        }
+
+        int count = Math.min(rv.getChildCount(), MAX_LIBRARY_VISIBLE_CHILDREN);
+        int rebound = 0;
+        boolean directUnavailable = (vdbInvalidateAllMethod == null || vdbExecutePendingMethod == null);
+        session.isRebinding = true;
+        try {
+            for (int i = 0; i < count; i++) {
+                View child = rv.getChildAt(i);
+                Object binding = getViewDataBinding(child);
+                Object item = extractCollectionItemFromBinding(binding);
+                if (item == null || !isSupportedLibraryItem(item)) {
+                    continue;
+                }
+                String mediaId = resolveContentItemCatalogMediaId(handles, item);
+                if (mediaId == null) {
+                    continue;
+                }
+                Object eff = handles.effectiveAlias(mediaId);
+                if (eff == null || !isAliasObjectAllowedFast(cfg, eff)) {
+                    continue;
+                }
+                String sig = aliasSignature(eff);
+                if (drained.contains(mediaId)
+                        || !sig.equals(session.lastAppliedSignatureByItem.get(item))
+                        || !sig.equals(session.lastAppliedSignatureByBinding.get(binding))) {
+                    applyAliasToLibraryItem(handles, item, eff);
+                    session.lastAppliedSignatureByItem.put(item, sig);
+                    session.lastAppliedSignatureByBinding.put(binding, sig);
+                    session.lastAppliedSignatureByMediaId.put(mediaId, sig);
+                    if (rebindViewDataBinding(binding)) {
+                        rebound++;
+                    } else if (directUnavailable) {
+                        rebound++;
+                    }
+                }
+            }
+        } finally {
+            session.isRebinding = false;
+        }
+
+        if (directUnavailable && !drained.isEmpty()) {
+            invokeSafe(libFragRefreshAdapterMethod, session.fragmentRef.get(), -1);
+        }
+        if (rebound > 0) {
+            libraryTriggerCount.addAndGet(rebound);
+        }
+    }
+
+    private Object getViewDataBinding(View child) {
+        if (child == null || vdbGetBindingMethod == null) {
+            return null;
+        }
+        return invokeSafe(vdbGetBindingMethod, null, child);
+    }
+
+    private Object extractCollectionItemFromBinding(Object binding) {
+        if (binding == null || collectionItemViewCls == null) {
+            return null;
+        }
+        Class<?> bindingClass = binding.getClass();
+        Object cached = bindingItemFieldCache.get(bindingClass);
+        if (cached == null) {
+            Field found = findCollectionItemField(bindingClass);
+            cached = (found != null) ? found : NO_BINDING_ITEM_FIELD;
+            bindingItemFieldCache.putIfAbsent(bindingClass, cached);
+        }
+        if (!(cached instanceof Field)) {
+            return null;
+        }
+        return AmppReflect.getFieldFast((Field) cached, binding);
+    }
+
+    private Field findCollectionItemField(Class<?> bindingClass) {
+        Class<?> current = bindingClass;
+        while (current != null && current != viewDataBindingCls && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                if (collectionItemViewCls.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private boolean isSupportedLibraryItem(Object item) {
+        if (item == null) {
+            return false;
+        }
+        if (modelSongCls != null && modelSongCls.isInstance(item)) {
+            return true;
+        }
+        if (modelMusicVideoCls != null && modelMusicVideoCls.isInstance(item)) {
+            return true;
+        }
+        if (modelAlbumCls != null && modelAlbumCls.isInstance(item)) {
+            return true;
+        }
+        return modelArtistItemCls != null && modelArtistItemCls.isInstance(item);
+    }
+
+    private String resolveContentItemCatalogMediaId(BridgeHandles handles, Object item) {
+        String catalogId = null;
+
+        Object subStoreId = invokeSafe(itemGetSubscriptionStoreIdMethod, item);
+        if (subStoreId instanceof String && isPositiveDigits((String) subStoreId)) {
+            catalogId = ((String) subStoreId).trim();
+        }
+        if (catalogId == null) {
+            Object rawId = invokeSafe(itemGetIdMethod, item);
+            if (rawId instanceof String && isPositiveDigits((String) rawId)) {
+                catalogId = ((String) rawId).trim();
+            }
+        }
+        if (catalogId == null) {
+            Object assetAdamId = invokeSafe(itemGetAssetAdamIdMethod, item);
+            if (assetAdamId instanceof Long && ((Long) assetAdamId).longValue() > 0L) {
+                catalogId = String.valueOf(assetAdamId);
+            }
+        }
+        if (catalogId == null) {
+            Object reportingAdamId = invokeSafe(itemGetReportingAdamIdMethod, item);
+            if (reportingAdamId instanceof Long && ((Long) reportingAdamId).longValue() > 0L) {
+                catalogId = String.valueOf(reportingAdamId);
+            }
+        }
+
+        if (catalogId == null) {
+            return null;
+        }
+        if (handles != null) {
+            String hostMediaId = handles.contentItemMediaId(item);
+            if (isPositiveDigits(hostMediaId)) {
+                return hostMediaId.trim();
+            }
+        }
+        return catalogId;
+    }
+
+    private void applyAliasToLibraryItem(BridgeHandles handles, Object item, Object alias) {
+        if (item == null || alias == null) {
+            return;
+        }
+        String title = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+        String artist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+        String album = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+
+        if (handles != null && handles.applierApplyPlaybackItemMethod != null) {
+            handles.applyAliasToPlaybackItem(item, alias, false);
+        } else {
+            if (!isBlank(title)) {
+                invokeSafe(itemSetTitleMethod, item, title);
+            }
+            if (!isBlank(artist)) {
+                invokeSafe(itemSetArtistNameMethod, item, artist);
+            }
+            if (!isBlank(album)) {
+                invokeSafe(itemSetCollectionNameMethod, item, album);
+            }
+        }
+
+        if (modelSongCls != null && modelSongCls.isInstance(item) && !isBlank(artist)) {
+            String curSub = AmppReflect.getStringFieldFast(songSubTitleField, item);
+            if (curSub != null && !isBlank(curSub) && !artist.equals(curSub)) {
+                invokeSafe(itemSetSubTitleMethod, item, artist);
+            }
+        }
+        invokeSafe(itemNotifyChangeMethod, item);
+    }
+
+    private boolean rebindViewDataBinding(Object binding) {
+        if (binding == null || vdbInvalidateAllMethod == null || vdbExecutePendingMethod == null) {
+            return false;
+        }
+        try {
+            vdbInvalidateAllMethod.invoke(binding);
+            vdbExecutePendingMethod.invoke(binding);
+            return true;
+        } catch (Throwable err) {
+            context.log("rebindViewDataBinding error", err);
+            return false;
         }
     }
 
@@ -1052,8 +1894,48 @@ final class TitleScopeHooks {
         return true;
     }
 
+    private static boolean isPositiveDigits(String s) {
+        if (!isDigits(s)) {
+            return false;
+        }
+        String t = s.trim();
+        for (int i = 0; i < t.length(); i++) {
+            if (t.charAt(i) != '0') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isBlank(String s) {
         return s == null || s.trim().isEmpty();
+    }
+
+    private static final class LibraryDetailsSession {
+        final WeakReference<Object> fragmentRef;
+        final WeakReference<ViewGroup> recyclerViewRef;
+        View.OnLayoutChangeListener layoutListener;
+        ViewTreeObserver.OnScrollChangedListener scrollListener;
+        Runnable scanRunnable;
+        Runnable rebindRunnable;
+        final Map<String, WeakReference<Object>> itemsByMediaId = new ConcurrentHashMap<>();
+        final Set<String> scheduledMediaIds = ConcurrentHashMap.newKeySet();
+        final Map<Object, String> registeredItems = Collections.synchronizedMap(new WeakHashMap<>());
+        final Map<Object, String> lastAppliedSignatureByItem = Collections.synchronizedMap(new WeakHashMap<>());
+        final Map<Object, String> lastAppliedSignatureByBinding = Collections.synchronizedMap(new WeakHashMap<>());
+        final Map<String, String> lastAppliedSignatureByMediaId = new ConcurrentHashMap<>();
+        final Set<String> pendingRebindMediaIds = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean scanScheduled = new AtomicBoolean(false);
+        final AtomicBoolean rebindScheduled = new AtomicBoolean(false);
+        volatile long firstDeferredScanAtMs = 0L;
+        volatile int bridgeRetryCount = 0;
+        volatile boolean isRebinding = false;
+        volatile boolean destroyed = false;
+
+        LibraryDetailsSession(Object fragment, ViewGroup recyclerView) {
+            this.fragmentRef = new WeakReference<>(fragment);
+            this.recyclerViewRef = new WeakReference<>(recyclerView);
+        }
     }
 
     private static final class Collection2AlbumSession {
@@ -1086,6 +1968,9 @@ final class TitleScopeHooks {
         final Object librarySurfaceHooks;
         final Object surfaceRuntime;
         final Object metadataStore;
+        final Object contentItemHooks;
+        final Object metadataRegistrationCoordinator;
+        final Object metadataApplier;
         final Handler mainHandler;
 
         final Method resScheduleMethod;
@@ -1098,6 +1983,9 @@ final class TitleScopeHooks {
         final Method libApplyAliasMethod;
         final Method surfaceMarkVisibleMethod;
         final Method storeHasOriginalMethod;
+        final Method contentItemMediaIdMethod;
+        final Method regRegisterPlaybackItemMethod;
+        final Method applierApplyPlaybackItemMethod;
 
         final ConcurrentHashMap<?, ?> storeOriginalMetadataMap;
         final ConcurrentHashMap<?, ?> storeOriginalArtistMap;
@@ -1116,6 +2004,9 @@ final class TitleScopeHooks {
                 Object librarySurfaceHooks,
                 Object surfaceRuntime,
                 Object metadataStore,
+                Object contentItemHooks,
+                Object metadataRegistrationCoordinator,
+                Object metadataApplier,
                 Handler mainHandler,
                 Method resScheduleMethod,
                 Method resEnsureOverrideMethod,
@@ -1127,6 +2018,9 @@ final class TitleScopeHooks {
                 Method libApplyAliasMethod,
                 Method surfaceMarkVisibleMethod,
                 Method storeHasOriginalMethod,
+                Method contentItemMediaIdMethod,
+                Method regRegisterPlaybackItemMethod,
+                Method applierApplyPlaybackItemMethod,
                 ConcurrentHashMap<?, ?> storeOriginalMetadataMap,
                 ConcurrentHashMap<?, ?> storeOriginalArtistMap,
                 ConcurrentHashMap<?, ?> storeSharedOriginalArtistMap,
@@ -1142,6 +2036,9 @@ final class TitleScopeHooks {
             this.librarySurfaceHooks = librarySurfaceHooks;
             this.surfaceRuntime = surfaceRuntime;
             this.metadataStore = metadataStore;
+            this.contentItemHooks = contentItemHooks;
+            this.metadataRegistrationCoordinator = metadataRegistrationCoordinator;
+            this.metadataApplier = metadataApplier;
             this.mainHandler = mainHandler;
             this.resScheduleMethod = resScheduleMethod;
             this.resEnsureOverrideMethod = resEnsureOverrideMethod;
@@ -1153,6 +2050,9 @@ final class TitleScopeHooks {
             this.libApplyAliasMethod = libApplyAliasMethod;
             this.surfaceMarkVisibleMethod = surfaceMarkVisibleMethod;
             this.storeHasOriginalMethod = storeHasOriginalMethod;
+            this.contentItemMediaIdMethod = contentItemMediaIdMethod;
+            this.regRegisterPlaybackItemMethod = regRegisterPlaybackItemMethod;
+            this.applierApplyPlaybackItemMethod = applierApplyPlaybackItemMethod;
             this.storeOriginalMetadataMap = storeOriginalMetadataMap;
             this.storeOriginalArtistMap = storeOriginalArtistMap;
             this.storeSharedOriginalArtistMap = storeSharedOriginalArtistMap;
@@ -1179,12 +2079,32 @@ final class TitleScopeHooks {
                         AmppReflect.findFieldInHierarchy(bridgeCls, "surfaceRuntime"), bridge);
                 Object store = AmppReflect.getFieldFast(
                         AmppReflect.findFieldInHierarchy(bridgeCls, "metadataStore"), bridge);
+                Object itemHooks = AmppReflect.getFieldFast(
+                        AmppReflect.findFieldInHierarchy(bridgeCls, "contentItemHooks"), bridge);
+                Object regCoord = AmppReflect.getFieldFast(
+                        AmppReflect.findFieldInHierarchy(bridgeCls, "metadataRegistrationCoordinator"), bridge);
+                Object applier = AmppReflect.getFieldFast(
+                        AmppReflect.findFieldInHierarchy(bridgeCls, "metadataApplier"), bridge);
                 Object runtimeObj = AmppReflect.getFieldFast(
                         AmppReflect.findFieldInHierarchy(bridgeCls, "runtime"), bridge);
 
                 if (resCoord == null || mediaCoord == null || libHooks == null || surfRt == null || store == null) {
                     return null;
                 }
+
+                Method contentItemMediaIdM = null;
+                if (itemHooks != null) {
+                    contentItemMediaIdM = AmppReflect.findMethodInHierarchy(itemHooks.getClass(), "mediaId", 2);
+                    if (contentItemMediaIdM == null) {
+                        contentItemMediaIdM = AmppReflect.findMethodInHierarchy(itemHooks.getClass(), "mediaId", 1);
+                    }
+                }
+                Method regPlaybackM = regCoord != null
+                        ? AmppReflect.findMethodInHierarchy(regCoord.getClass(), "registerPlaybackItem", 4)
+                        : null;
+                Method applierPlaybackM = applier != null
+                        ? AmppReflect.findMethodInHierarchy(applier.getClass(), "applyAliasToPlaybackItem", 3)
+                        : null;
 
                 Handler handler = null;
                 if (runtimeObj != null) {
@@ -1208,6 +2128,9 @@ final class TitleScopeHooks {
                         libHooks,
                         surfRt,
                         store,
+                        itemHooks,
+                        regCoord,
+                        applier,
                         handler,
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "schedule", 3),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "ensureOverride", 4),
@@ -1219,6 +2142,9 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "applyAliasToEntityRefs", 2),
                         AmppReflect.findMethodInHierarchy(surfRt.getClass(), "markVisible", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "hasOriginalMetadata", 1),
+                        contentItemMediaIdM,
+                        regPlaybackM,
+                        applierPlaybackM,
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalMetadataOverrides"), store)),
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalArtistOverrides"), store)),
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "sharedOriginalArtistOverrides"), store)),
@@ -1237,6 +2163,37 @@ final class TitleScopeHooks {
 
         private static ConcurrentHashMap<?, ?> asConcurrentMap(Object obj) {
             return obj instanceof ConcurrentHashMap<?, ?> ? (ConcurrentHashMap<?, ?>) obj : null;
+        }
+
+        String contentItemMediaId(Object item) {
+            if (contentItemHooks == null || contentItemMediaIdMethod == null || item == null) {
+                return null;
+            }
+            Object res = contentItemMediaIdMethod.getParameterCount() == 2
+                    ? invokeSafe(contentItemMediaIdMethod, contentItemHooks, item, false)
+                    : invokeSafe(contentItemMediaIdMethod, contentItemHooks, item);
+            return res instanceof String ? (String) res : null;
+        }
+
+        void registerPlaybackItem(String mediaId, Object item, boolean notifyChange, boolean analyzeMetadata) {
+            if (metadataRegistrationCoordinator == null || regRegisterPlaybackItemMethod == null) {
+                return;
+            }
+            invokeSafe(
+                    regRegisterPlaybackItemMethod,
+                    metadataRegistrationCoordinator,
+                    mediaId,
+                    item,
+                    notifyChange,
+                    analyzeMetadata
+            );
+        }
+
+        void applyAliasToPlaybackItem(Object item, Object alias, boolean notifyChange) {
+            if (metadataApplier == null || applierApplyPlaybackItemMethod == null) {
+                return;
+            }
+            invokeSafe(applierApplyPlaybackItemMethod, metadataApplier, item, alias, notifyChange);
         }
 
         String entityCatalogId(Object entity, Object knownAttributes) {
