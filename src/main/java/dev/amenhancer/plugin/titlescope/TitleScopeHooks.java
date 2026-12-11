@@ -30,18 +30,24 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Installs AM++ internal metadata hooks to enforce user-defined title-correction scope
- * and optimize both legacy and Apple Music 7.1.0+ (collection2) album-page correction.
+ * Installs AM++ internal metadata hooks using ONLY low-frequency policy/source boundaries
+ * and collection2 album ViewModel observers.
  *
- * <p>All reflected {@link Field} and {@link Method} handles are resolved once during
- * {@link #installAll()} or one-time {@link BridgeHandles} capture so hot hook callbacks
- * never scan declared class members.</p>
+ * <p>Design invariants to guarantee zero main-thread lag and zero state-machine loops:
+ * <ul>
+ *   <li>No hooks on high-frequency UI getters ({@code effectiveAlias}, {@code originalMetadata},
+ *       {@code selectEffectiveMetadataAlias}, {@code shouldResolveMetadataFromGetter}, etc.).</li>
+ *   <li>No blocking {@code before} hooks on {@code AppleMetadataOverrideStore.remember*} or
+ *       {@code AppleMetadataOverrideApplicationCoordinator.apply}; AM++'s state machine always
+ *       completes normally.</li>
+ *   <li>One-time bridge capture observers close themselves immediately once captured.</li>
+ *   <li>All reflected {@link Field} and {@link Method} handles are cached during setup.</li>
+ * </ul>
+ * </p>
  */
 final class TitleScopeHooks {
     private static final String CLS_SURFACE_BRIDGE =
             "dev.amenhancer.module.hook.HleMetadataSurfaceBridge";
-    private static final String CLS_CATALOG_RESOLVER =
-            "io.github.proify.lyricon.amprovider.xposed.AppleInternalCatalogResolver";
     private static final String CLS_CATALOG_RESOLVER_COMPANION =
             "io.github.proify.lyricon.amprovider.xposed.AppleInternalCatalogResolver$Companion";
     private static final String CLS_ALIAS =
@@ -50,16 +56,10 @@ final class TitleScopeHooks {
             "io.github.proify.lyricon.amprovider.xposed.AppleInternalCatalogResolver$RequestPriority";
     private static final String CLS_ORIGINAL_POLICY =
             "com.juren233.hyperlyricsenhanced.common.lyric.AppleOriginalMetadataPolicy";
-    private static final String CLS_METADATA_POLICIES_KT =
-            "io.github.proify.lyricon.amprovider.xposed.AppleMetadataPoliciesKt";
     private static final String CLS_RESOLUTION_COORDINATOR =
             "io.github.proify.lyricon.amprovider.xposed.AppleInAppMetadataResolutionCoordinator";
-    private static final String CLS_OVERRIDE_STORE =
-            "io.github.proify.lyricon.amprovider.xposed.AppleMetadataOverrideStore";
     private static final String CLS_OVERRIDE_APP_COORDINATOR =
             "io.github.proify.lyricon.amprovider.xposed.AppleMetadataOverrideApplicationCoordinator";
-    private static final String CLS_COLLECTION_SURFACE_HOOKS =
-            "io.github.proify.lyricon.amprovider.xposed.AppleCollectionSurfaceHooks";
     private static final String CLS_LIBRARY_SURFACE_HOOKS =
             "io.github.proify.lyricon.amprovider.xposed.AppleLibrarySurfaceHooks";
     private static final String CLS_ORIGINAL_RESOLUTION_MODE =
@@ -76,23 +76,21 @@ final class TitleScopeHooks {
             "com.apple.android.music.mediaapi.models.internals.Relationship";
     private static final String CLS_MEDIA_ATTRIBUTES =
             "com.apple.android.music.mediaapi.models.internals.Attributes";
-    private static final String CLS_LEGACY_ALBUM_CONTROLLER =
-            "com.apple.android.music.collection.mediaapi.controller.AlbumPageController";
 
-    private static final long ALBUM_ACTIVITY_WINDOW_MS = 15_000L;
-    private static final long REFRESH_DEBOUNCE_MS = 180L;
+    private static final long REFRESH_DEBOUNCE_MS = 200L;
+    private static final int MAX_BRIDGE_CAPTURE_ATTEMPTS = 5;
 
     private final PluginContext context;
     private final AtomicReference<ScopeConfig> configRef;
     private final List<PluginRegistration> registrations = new ArrayList<>();
 
-    // Pre-cached Alias fields (resolved once in installAll)
+    // Pre-cached Alias fields
     private Field aliasLanguageField;
     private Field aliasTitleField;
     private Field aliasArtistField;
     private Field aliasAlbumField;
 
-    // Pre-cached host class methods (resolved once in installAll)
+    // Pre-cached host class methods (7.1.0-1629 collection2)
     private Method vmRefreshDataMethod;
     private Method mediaEntityGetIdMethod;
     private Method mediaEntityGetRelationshipsMethod;
@@ -104,26 +102,19 @@ final class TitleScopeHooks {
     private Method attributesSetArtistNameMethod;
     private Method attributesSetAlbumNameMethod;
 
-    // Pre-cached AM++ helper fields (resolved once in installAll)
+    // Pre-cached AM++ host-container fields for one-time bridge capture
     private Field appCoordResolutionCoordField;
     private Field appCoordLibraryHooksField;
     private Field resolutionCoordHostField;
     private Field libraryHooksHostField;
-    private Field collectionAlbumBuildDataField;
-    private Field buildDataMediaIdField;
 
-    // Live bridge capture (initialized once on first metadata activity)
+    // Self-closing one-time bridge capture
     private final Object bridgeLock = new Object();
     private volatile boolean bridgeCaptured = false;
     private volatile BridgeHandles bridgeHandles = null;
-
-    // Legacy album tracking
-    private final Set<Object> attachedLegacyControllers =
-            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
-    private final AtomicInteger activeLegacyControllerCount = new AtomicInteger(0);
-    private final AtomicLong lastAlbumInteractionMs = new AtomicLong(0L);
-    private final Map<String, String> legacyTrackToAlbumMediaId = new ConcurrentHashMap<>();
-    private final Set<String> triggeredLegacyAlbumHeaderIds = ConcurrentHashMap.newKeySet();
+    private final AtomicInteger bridgeCaptureAttempts = new AtomicInteger(0);
+    private final AtomicReference<PluginRegistration> libCaptureReg = new AtomicReference<>(null);
+    private final AtomicReference<PluginRegistration> schedCaptureReg = new AtomicReference<>(null);
 
     // Apple Music 7.1.0 collection2 album tracking
     private final Map<Object, Collection2AlbumSession> collection2SessionsByVm =
@@ -175,7 +166,7 @@ final class TitleScopeHooks {
     void onConfigChanged() {
         BridgeHandles handles = bridgeHandles;
         if (handles != null) {
-            purgeDisallowedCachedEntries(handles, configRef.get());
+            purgeLockFreeStoreMaps(handles, configRef.get());
         }
     }
 
@@ -184,13 +175,12 @@ final class TitleScopeHooks {
         ClassLoader hostLoader = context.getHostClassLoader();
 
         initPreCachedHandles(amppLoader, hostLoader);
-        installLanguageAllowlistHooks(amppLoader);
-        installRomajiPolicyHooks(amppLoader);
-        installWriteAndCacheFilterHooks(amppLoader);
-        installAlbumOptimizationHooks(amppLoader, hostLoader);
+        installScopePolicyHooks(amppLoader);
+        installSelfClosingBridgeCapture(amppLoader);
+        installCollection2AlbumHooks(amppLoader, hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.1.0 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.0 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount + ")",
@@ -199,6 +189,7 @@ final class TitleScopeHooks {
     }
 
     void closeAll() {
+        closeCaptureRegistrations();
         for (int i = registrations.size() - 1; i >= 0; i--) {
             try {
                 registrations.get(i).close();
@@ -206,9 +197,6 @@ final class TitleScopeHooks {
             }
         }
         registrations.clear();
-        attachedLegacyControllers.clear();
-        legacyTrackToAlbumMediaId.clear();
-        triggeredLegacyAlbumHeaderIds.clear();
         collection2SessionsByVm.clear();
         collection2SessionByMediaId.clear();
         bridgeHandles = null;
@@ -238,11 +226,6 @@ final class TitleScopeHooks {
         Class<?> libHooksCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_SURFACE_HOOKS);
         if (libHooksCls != null) {
             libraryHooksHostField = AmppReflect.findFieldInHierarchy(libHooksCls, "host");
-        }
-
-        Class<?> colHooksCls = AmppReflect.loadClassOrNull(amppLoader, CLS_COLLECTION_SURFACE_HOOKS);
-        if (colHooksCls != null) {
-            collectionAlbumBuildDataField = AmppReflect.findFieldInHierarchy(colHooksCls, "albumPageBuildData");
         }
 
         Class<?> baseVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION2_BASE_VM);
@@ -300,18 +283,72 @@ final class TitleScopeHooks {
         return cfg.isAliasAllowed(language, title, artist);
     }
 
-    private void installLanguageAllowlistHooks(ClassLoader amppLoader) {
+    // -------------------------------------------------------------------------
+    // 1. Low-frequency Language & Cache Policy Hooks (4 hooks total)
+    // -------------------------------------------------------------------------
+
+    private void installScopePolicyHooks(ClassLoader amppLoader) {
         Class<?> companionCls = AmppReflect.loadClassOrNull(amppLoader, CLS_CATALOG_RESOLVER_COMPANION);
-        if (companionCls == null) {
-            context.log("Target not found: " + CLS_CATALOG_RESOLVER_COMPANION, null);
-            return;
-        }
-        String[] methodNames = {
-                "languageTagsForOriginalMetadata",
-                "languageTagsForGenre"
-        };
-        for (String methodName : methodNames) {
-            for (Method m : AmppReflect.findAllMethodsByName(companionCls, methodName)) {
+        if (companionCls != null) {
+            // Hook 1: storefrontForOriginalLanguage(String)
+            // Gatekeeper for supportedOriginalLanguageOrNull, canonicalCachedOriginalAlias,
+            // AppleOriginalMetadataCache SQLite/SharedPreferences reads, and original entity queries.
+            for (Method m : AmppReflect.findMethods(companionCls, "storefrontForOriginalLanguage", 1)) {
+                if (registerHook(m, new PluginHook() {
+                    @Override
+                    public void before(PluginCall call) {
+                        try {
+                            Object[] args = call.getArguments();
+                            if (args == null || args.length < 1 || !(args[0] instanceof String)) {
+                                return;
+                            }
+                            String lang = (String) args[0];
+                            if (!configRef.get().isLanguageAllowed(lang)) {
+                                blockedCount.incrementAndGet();
+                                call.returnResult(null);
+                            }
+                        } catch (Throwable err) {
+                            context.log("storefrontForOriginalLanguage filter error", err);
+                        }
+                    }
+                })) {
+                    cacheHookCount++;
+                }
+            }
+
+            // Hook 2: isAcceptableOriginalAlias(Alias, String)
+            // Filters pre-warmed memoryCache entries in AppleOriginalMetadataCache.
+            for (Method m : AmppReflect.findMethods(companionCls, "isAcceptableOriginalAlias", 2)) {
+                if (registerHook(m, new PluginHook() {
+                    @Override
+                    public void before(PluginCall call) {
+                        try {
+                            ScopeConfig cfg = configRef.get();
+                            if (!cfg.filterCachedAliases) {
+                                return;
+                            }
+                            Object[] args = call.getArguments();
+                            if (args == null || args.length < 2) {
+                                return;
+                            }
+                            Object alias = args[0];
+                            String sourceLang = args[1] instanceof String ? (String) args[1] : null;
+                            if ((sourceLang != null && !cfg.isLanguageAllowed(sourceLang))
+                                    || (alias != null && !isAliasObjectAllowedFast(cfg, alias))) {
+                                blockedCount.incrementAndGet();
+                                call.returnResult(Boolean.FALSE);
+                            }
+                        } catch (Throwable err) {
+                            context.log("isAcceptableOriginalAlias filter error", err);
+                        }
+                    }
+                })) {
+                    cacheHookCount++;
+                }
+            }
+
+            // Hook 3: languageTagsForOriginalMetadata(4-arg)
+            for (Method m : AmppReflect.findMethods(companionCls, "languageTagsForOriginalMetadata", 4)) {
                 if (!List.class.isAssignableFrom(m.getReturnType())) {
                     continue;
                 }
@@ -349,256 +386,171 @@ final class TitleScopeHooks {
                                 call.returnResult(filtered);
                             }
                         } catch (Throwable err) {
-                            context.log("Language allowlist filter error", err);
+                            context.log("languageTagsForOriginalMetadata filter error", err);
                         }
                     }
                 })) {
                     langHookCount++;
                 }
             }
+        } else {
+            context.log("Target not found: " + CLS_CATALOG_RESOLVER_COMPANION, null);
         }
-    }
 
-    private void installRomajiPolicyHooks(ClassLoader amppLoader) {
+        // Hook 4: shouldProbeCjkOriginalMetadata(4-arg) - Romaji-only title check
         Class<?> policyCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ORIGINAL_POLICY);
-        if (policyCls == null) {
-            context.log("Target not found: " + CLS_ORIGINAL_POLICY, null);
-            return;
-        }
-        for (Method m : AmppReflect.findMethods(policyCls, "shouldProbeCjkOriginalMetadata", 4)) {
-            if (registerHook(m, new PluginHook() {
-                @Override
-                public void after(PluginCall call) {
-                    try {
-                        if (call.getThrowable() != null || !Boolean.TRUE.equals(call.getResult())) {
-                            return;
+        if (policyCls != null) {
+            for (Method m : AmppReflect.findMethods(policyCls, "shouldProbeCjkOriginalMetadata", 4)) {
+                if (registerHook(m, new PluginHook() {
+                    @Override
+                    public void before(PluginCall call) {
+                        try {
+                            ScopeConfig cfg = configRef.get();
+                            if (!cfg.romajiOnly) {
+                                return;
+                            }
+                            Object[] args = call.getArguments();
+                            if (args == null || args.length < 2) {
+                                return;
+                            }
+                            String title = args[1] instanceof String ? (String) args[1] : null;
+                            if (title != null && ScopeConfig.containsCjkKanaOrHangul(title)) {
+                                call.returnResult(Boolean.FALSE);
+                            }
+                        } catch (Throwable err) {
+                            context.log("shouldProbeCjkOriginalMetadata filter error", err);
                         }
-                        Object[] args = call.getArguments();
-                        if (args == null || args.length < 2) {
-                            return;
-                        }
-                        String title = args[1] instanceof String ? (String) args[1] : null;
-                        if (!configRef.get().shouldCorrectTitle(title)) {
-                            call.returnResult(Boolean.FALSE);
-                        }
-                    } catch (Throwable err) {
-                        context.log("Romaji policy filter error", err);
                     }
+                })) {
+                    langHookCount++;
                 }
-            })) {
-                langHookCount++;
             }
+        } else {
+            context.log("Target not found: " + CLS_ORIGINAL_POLICY, null);
         }
     }
 
-    private void installWriteAndCacheFilterHooks(ClassLoader amppLoader) {
-        // 1. Capture live bridge cheaply on first registerEntity call (1 volatile read afterward)
+    // -------------------------------------------------------------------------
+    // 2. Self-closing One-time HleMetadataSurfaceBridge Capture
+    // -------------------------------------------------------------------------
+
+    private void installSelfClosingBridgeCapture(ClassLoader amppLoader) {
         Class<?> libHooksCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_SURFACE_HOOKS);
         if (libHooksCls != null) {
-            for (Method m : AmppReflect.findMethods(libHooksCls, "registerEntity", 6)) {
-                if (registerObserve(m, new PluginObserver() {
+            Method regEntity = AmppReflect.findMethod(libHooksCls, "registerEntity", 6);
+            if (regEntity != null) {
+                PluginRegistration reg = context.getHooks().observe(regEntity, new PluginObserver() {
                     @Override
                     public void before(PluginObservation call) {
-                        if (!bridgeCaptured) {
-                            captureBridgeFromLibraryHooks(call.getReceiver());
-                        }
+                        tryCaptureBridge(call.getReceiver(), true);
                     }
-                })) {
-                    cacheHookCount++;
-                }
+                });
+                libCaptureReg.set(reg);
+                registrations.add(reg);
+                cacheHookCount++;
             }
         }
 
-        // 2. Block disallowed cached artist region reads
-        Class<?> resolverCls = AmppReflect.loadClassOrNull(amppLoader, CLS_CATALOG_RESOLVER);
-        if (resolverCls != null) {
-            for (Method m : AmppReflect.findMethods(resolverCls, "cachedOriginalArtistRegion", 1)) {
-                if (registerHook(m, new PluginHook() {
+        Class<?> resCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_RESOLUTION_COORDINATOR);
+        if (resCoordCls != null) {
+            Method scheduleMethod = AmppReflect.findMethod(resCoordCls, "schedule", 3);
+            if (scheduleMethod != null) {
+                PluginRegistration reg = context.getHooks().observe(scheduleMethod, new PluginObserver() {
                     @Override
-                    public void after(PluginCall call) {
-                        try {
-                            if (call.getThrowable() != null) {
-                                return;
-                            }
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            Object res = call.getResult();
-                            if (res instanceof String && !cfg.isLanguageAllowed((String) res)) {
-                                blockedCount.incrementAndGet();
-                                call.returnResult(null);
-                            }
-                        } catch (Throwable err) {
-                            context.log("cachedOriginalArtistRegion filter error", err);
-                        }
+                    public void before(PluginObservation call) {
+                        tryCaptureBridge(call.getReceiver(), false);
                     }
-                })) {
-                    cacheHookCount++;
-                }
-            }
-        }
-
-        // 3. Block disallowed writes into AppleMetadataOverrideStore (low-frequency write boundary)
-        Class<?> storeCls = AmppReflect.loadClassOrNull(amppLoader, CLS_OVERRIDE_STORE);
-        if (storeCls != null) {
-            String[] twoArgAliasWriters = {
-                    "rememberOriginalArtist",
-                    "rememberOriginalArtistIfAbsent",
-                    "rememberSharedOriginalArtist"
-            };
-            for (String writer : twoArgAliasWriters) {
-                for (Method m : AmppReflect.findMethods(storeCls, writer, 2)) {
-                    if (registerHook(m, new PluginHook() {
-                        @Override
-                        public void before(PluginCall call) {
-                            try {
-                                ScopeConfig cfg = configRef.get();
-                                if (!cfg.filterCachedAliases) {
-                                    return;
-                                }
-                                Object[] args = call.getArguments();
-                                if (args == null || args.length < 2) {
-                                    return;
-                                }
-                                Object alias = args[1];
-                                if (alias != null && !isAliasObjectAllowedFast(cfg, alias)) {
-                                    blockedCount.incrementAndGet();
-                                    if (call.getMethod() instanceof Method
-                                            && ((Method) call.getMethod()).getReturnType() != Void.TYPE) {
-                                        call.returnResult(alias);
-                                    } else {
-                                        call.returnResult(null);
-                                    }
-                                }
-                            } catch (Throwable err) {
-                                context.log("Store artist write filter error", err);
-                            }
-                        }
-                    })) {
-                        cacheHookCount++;
-                    }
-                }
-            }
-
-            for (Method m : AmppReflect.findMethods(storeCls, "rememberOriginalMetadata", 3)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 2) {
-                                return;
-                            }
-                            Object alias = args[1];
-                            if (alias != null && !isAliasObjectAllowedFast(cfg, alias)) {
-                                blockedCount.incrementAndGet();
-                                call.returnResult(null);
-                            }
-                        } catch (Throwable err) {
-                            context.log("Store metadata write filter error", err);
-                        }
-                    }
-                })) {
-                    cacheHookCount++;
-                }
-            }
-
-            for (Method m : AmppReflect.findMethods(storeCls, "rememberOriginalLanguage", 2)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 2) {
-                                return;
-                            }
-                            if (args[1] instanceof String && !cfg.isLanguageAllowed((String) args[1])) {
-                                blockedCount.incrementAndGet();
-                                call.returnResult(null);
-                            }
-                        } catch (Throwable err) {
-                            context.log("Store language write filter error", err);
-                        }
-                    }
-                })) {
-                    cacheHookCount++;
-                }
-            }
-        }
-
-        // 4. Single ultra-fast safety-net on effectiveAlias (zero reflection when result == null)
-        Class<?> coordinatorCls = AmppReflect.loadClassOrNull(amppLoader, CLS_RESOLUTION_COORDINATOR);
-        if (coordinatorCls != null) {
-            for (Method m : AmppReflect.findMethods(coordinatorCls, "effectiveAlias", 1)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void after(PluginCall call) {
-                        try {
-                            if (!bridgeCaptured) {
-                                captureBridgeFromResolutionCoordinator(call.getReceiver());
-                            }
-                            if (call.getThrowable() != null) {
-                                return;
-                            }
-                            Object alias = call.getResult();
-                            if (alias == null) {
-                                return;
-                            }
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            if (!isAliasObjectAllowedFast(cfg, alias)) {
-                                blockedCount.incrementAndGet();
-                                Object[] args = call.getArguments();
-                                if (args != null && args.length > 0 && args[0] instanceof String) {
-                                    evictSingleIdFromStore(bridgeHandles, (String) args[0]);
-                                }
-                                call.returnResult(null);
-                            }
-                        } catch (Throwable err) {
-                            context.log("effectiveAlias filter error", err);
-                        }
-                    }
-                })) {
-                    cacheHookCount++;
-                }
+                });
+                schedCaptureReg.set(reg);
+                registrations.add(reg);
+                cacheHookCount++;
             }
         }
     }
 
-    private void installAlbumOptimizationHooks(ClassLoader amppLoader, ClassLoader hostLoader) {
-        // A. Apple Music 7.1.0-1629 collection2 AlbumPageFragment / BaseCollectionViewModel
+    private void tryCaptureBridge(Object receiver, boolean fromLibraryHooks) {
+        if (bridgeCaptured || receiver == null) {
+            closeCaptureRegistrations();
+            return;
+        }
+        if (bridgeCaptureAttempts.incrementAndGet() > MAX_BRIDGE_CAPTURE_ATTEMPTS) {
+            closeCaptureRegistrations();
+            return;
+        }
+        Object host = AmppReflect.getFieldFast(
+                fromLibraryHooks ? libraryHooksHostField : resolutionCoordHostField,
+                receiver
+        );
+        if (host != null) {
+            captureBridgeFromHost(host);
+        }
+        if (bridgeCaptured) {
+            closeCaptureRegistrations();
+        }
+    }
+
+    private void closeCaptureRegistrations() {
+        PluginRegistration r1 = libCaptureReg.getAndSet(null);
+        if (r1 != null) {
+            try {
+                r1.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        PluginRegistration r2 = schedCaptureReg.getAndSet(null);
+        if (r2 != null) {
+            try {
+                r2.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Apple Music 7.1.0-1629 collection2 Album Page Auto-Correction
+    // -------------------------------------------------------------------------
+
+    private void installCollection2AlbumHooks(ClassLoader amppLoader, ClassLoader hostLoader) {
         Class<?> baseVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION2_BASE_VM);
         Class<?> mediaEntityCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ENTITY);
         if (baseVmCls != null && mediaEntityCls != null) {
             for (Method m : AmppReflect.findMethods(baseVmCls, "setData", 1)) {
                 Class<?>[] params = m.getParameterTypes();
                 if (params.length == 1 && mediaEntityCls.isAssignableFrom(params[0])) {
-                    if (registerHook(m, new PluginHook() {
+                    if (registerObserve(m, new PluginObserver() {
                         @Override
-                        public void after(PluginCall call) {
+                        public void after(PluginObservation call) {
                             try {
                                 if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
                                     return;
                                 }
-                                Object vm = call.getReceiver();
+                                final Object vm = call.getReceiver();
                                 Object[] args = call.getArguments();
-                                Object entity = (args != null && args.length > 0) ? args[0] : null;
-                                if (vm != null && entity != null) {
-                                    onCollection2SetData(vm, entity);
+                                final Object entity = (args != null && args.length > 0) ? args[0] : null;
+                                if (vm == null || entity == null) {
+                                    return;
                                 }
+                                Collection2AlbumSession existing = collection2SessionsByVm.get(vm);
+                                if (existing != null && existing.albumEntityRef.get() == entity) {
+                                    return;
+                                }
+                                BridgeHandles handles = bridgeHandles;
+                                if (handles == null) {
+                                    if (loggedNoBridgeWarning.add("no-bridge")) {
+                                        context.log("collection2 setData before bridge ready", null);
+                                    }
+                                    return;
+                                }
+                                // Post off the synchronous setData frame so navigation stays 60fps
+                                handles.mainHandler.post(() -> {
+                                    try {
+                                        onCollection2SetDataAsync(handles, vm, entity);
+                                    } catch (Throwable err) {
+                                        context.log("collection2 async setData error", err);
+                                    }
+                                });
                             } catch (Throwable err) {
-                                context.log("collection2 setData hook error", err);
+                                context.log("collection2 setData observe error", err);
                             }
                         }
                     })) {
@@ -623,42 +575,35 @@ final class TitleScopeHooks {
                 albumHookCount++;
             }
         } else {
-            context.log("collection2 targets missing: baseVm=" + (baseVmCls != null) + ", mediaEntity=" + (mediaEntityCls != null), null);
+            context.log(
+                    "collection2 targets missing: baseVm=" + (baseVmCls != null)
+                            + ", mediaEntity=" + (mediaEntityCls != null),
+                    null
+            );
         }
 
-        // B. Override application coordinator: block disallowed writes & trigger collection2/legacy UI refresh
+        // Read-only observe on AppleMetadataOverrideApplicationCoordinator.apply(8)
         Class<?> appCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_OVERRIDE_APP_COORDINATOR);
         if (appCoordCls != null) {
             for (Method m : AmppReflect.findMethods(appCoordCls, "apply", 8)) {
-                if (registerHook(m, new PluginHook() {
+                if (registerObserve(m, new PluginObserver() {
                     @Override
-                    public void before(PluginCall call) {
+                    public void after(PluginObservation call) {
                         try {
                             if (!bridgeCaptured) {
-                                captureBridgeFromAppCoordinator(call.getReceiver());
+                                Object receiver = call.getReceiver();
+                                if (receiver != null) {
+                                    Object coord = AmppReflect.getFieldFast(appCoordResolutionCoordField, receiver);
+                                    if (coord != null) {
+                                        tryCaptureBridge(coord, false);
+                                    } else {
+                                        Object libHooks = AmppReflect.getFieldFast(appCoordLibraryHooksField, receiver);
+                                        if (libHooks != null) {
+                                            tryCaptureBridge(libHooks, true);
+                                        }
+                                    }
+                                }
                             }
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 5) {
-                                return;
-                            }
-                            Object alias = args[1];
-                            boolean originalMetadata = Boolean.TRUE.equals(args[4]);
-                            if (originalMetadata && alias != null && !isAliasObjectAllowedFast(cfg, alias)) {
-                                blockedCount.incrementAndGet();
-                                call.returnResult(null);
-                            }
-                        } catch (Throwable err) {
-                            context.log("Override apply before filter error", err);
-                        }
-                    }
-
-                    @Override
-                    public void after(PluginCall call) {
-                        try {
                             if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
                                 return;
                             }
@@ -672,157 +617,12 @@ final class TitleScopeHooks {
                             if (mediaId == null || alias == null || !originalMetadata) {
                                 return;
                             }
-                            ScopeConfig cfg = configRef.get();
-                            if (!isAliasObjectAllowedFast(cfg, alias)) {
+                            if (!isAliasObjectAllowedFast(configRef.get(), alias)) {
                                 return;
                             }
                             onOriginalOverrideApplied(mediaId, alias);
                         } catch (Throwable err) {
-                            context.log("Override apply after album optimize error", err);
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-        }
-
-        // C. Lightweight legacy Epoxy collection & policy support (low-frequency paths)
-        Class<?> policiesCls = AmppReflect.loadClassOrNull(amppLoader, CLS_METADATA_POLICIES_KT);
-        if (policiesCls != null) {
-            for (Method m : AmppReflect.findMethods(policiesCls, "shouldRefreshInAppSurface", 3)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void after(PluginCall call) {
-                        try {
-                            if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
-                                return;
-                            }
-                            if (!Boolean.TRUE.equals(call.getResult()) && isLegacyAlbumRecentlyActive()) {
-                                albumTriggerCount.incrementAndGet();
-                                call.returnResult(Boolean.TRUE);
-                            }
-                        } catch (Throwable err) {
-                            context.log("shouldRefreshInAppSurface hook error", err);
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-
-            for (Method m : AmppReflect.findMethods(policiesCls, "shouldNotifyInAppModelChange", 3)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void after(PluginCall call) {
-                        try {
-                            if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
-                                return;
-                            }
-                            if (!Boolean.TRUE.equals(call.getResult()) && isLegacyAlbumRecentlyActive()) {
-                                albumTriggerCount.incrementAndGet();
-                                call.returnResult(Boolean.TRUE);
-                            }
-                        } catch (Throwable err) {
-                            context.log("shouldNotifyInAppModelChange hook error", err);
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-        }
-
-        Class<?> coordinatorCls = AmppReflect.loadClassOrNull(amppLoader, CLS_RESOLUTION_COORDINATOR);
-        Class<?> priorityEnumCls = AmppReflect.loadClassOrNull(amppLoader, CLS_REQUEST_PRIORITY);
-        if (coordinatorCls != null && priorityEnumCls != null) {
-            final Object activePageConst = AmppReflect.enumConstant(priorityEnumCls, "ACTIVE_PAGE");
-            for (Method m : AmppReflect.findMethods(coordinatorCls, "schedule", 3)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            if (!bridgeCaptured) {
-                                captureBridgeFromResolutionCoordinator(call.getReceiver());
-                            }
-                            if (!configRef.get().optimizeAlbumPage || activePageConst == null) {
-                                return;
-                            }
-                            if (!isLegacyAlbumRecentlyActive()) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 2 || !(args[1] instanceof Enum<?>)) {
-                                return;
-                            }
-                            if ("BACKGROUND".equals(((Enum<?>) args[1]).name())) {
-                                args[1] = activePageConst;
-                                albumTriggerCount.incrementAndGet();
-                            }
-                        } catch (Throwable err) {
-                            context.log("Resolution schedule hook error", err);
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-        }
-
-        Class<?> collectionCls = AmppReflect.loadClassOrNull(amppLoader, CLS_COLLECTION_SURFACE_HOOKS);
-        if (collectionCls != null) {
-            for (Method m : AmppReflect.findMethods(collectionCls, "schedulePageMetadataResolution", 3)) {
-                if (registerObserve(m, new PluginObserver() {
-                    @Override
-                    public void before(PluginObservation call) {
-                        try {
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 3 || !"album".equals(args[2])) {
-                                return;
-                            }
-                            lastAlbumInteractionMs.set(System.currentTimeMillis());
-                            albumTriggerCount.incrementAndGet();
-                            String albumMediaId = resolveAlbumMediaIdFromCollectionHooks(call.getReceiver(), args[0]);
-                            if (albumMediaId != null && args[1] instanceof Collection<?>) {
-                                for (Object idObj : (Collection<?>) args[1]) {
-                                    if (idObj != null) {
-                                        legacyTrackToAlbumMediaId.put(idObj.toString(), albumMediaId);
-                                    }
-                                }
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-        }
-
-        Class<?> legacyAlbumControllerCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LEGACY_ALBUM_CONTROLLER);
-        if (legacyAlbumControllerCls != null) {
-            for (Method m : AmppReflect.findMethods(legacyAlbumControllerCls, "onAttachedToRecyclerView", 1)) {
-                if (registerObserve(m, new PluginObserver() {
-                    @Override
-                    public void after(PluginObservation call) {
-                        Object controller = call.getReceiver();
-                        if (controller != null && attachedLegacyControllers.add(controller)) {
-                            activeLegacyControllerCount.set(attachedLegacyControllers.size());
-                            lastAlbumInteractionMs.set(System.currentTimeMillis());
-                            albumTriggerCount.incrementAndGet();
-                        }
-                    }
-                })) {
-                    albumHookCount++;
-                }
-            }
-            for (Method m : AmppReflect.findMethods(legacyAlbumControllerCls, "onDetachedFromRecyclerView", 1)) {
-                if (registerObserve(m, new PluginObserver() {
-                    @Override
-                    public void before(PluginObservation call) {
-                        Object controller = call.getReceiver();
-                        if (controller != null && attachedLegacyControllers.remove(controller)) {
-                            activeLegacyControllerCount.set(attachedLegacyControllers.size());
+                            context.log("apply observe error", err);
                         }
                     }
                 })) {
@@ -832,11 +632,7 @@ final class TitleScopeHooks {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Apple Music 7.1.0-1629 collection2 Album Page handling
-    // -------------------------------------------------------------------------
-
-    private void onCollection2SetData(Object vm, Object albumEntity) {
+    private void onCollection2SetDataAsync(BridgeHandles handles, Object vm, Object albumEntity) {
         if (mediaEntityGetRelationshipsMethod == null) {
             return;
         }
@@ -850,13 +646,6 @@ final class TitleScopeHooks {
         }
         Object[] tracks = (Object[]) tracksObj;
         if (tracks.length == 0) {
-            return;
-        }
-        BridgeHandles handles = bridgeHandles;
-        if (handles == null) {
-            if (loggedNoBridgeWarning.add("no-bridge")) {
-                context.log("collection2 setData observed before HleMetadataSurfaceBridge ready", null);
-            }
             return;
         }
 
@@ -924,7 +713,6 @@ final class TitleScopeHooks {
             collection2SessionByMediaId.put(id, sessionRef);
         }
 
-        lastAlbumInteractionMs.set(System.currentTimeMillis());
         albumTriggerCount.incrementAndGet();
 
         handles.markVisible(allIds);
@@ -988,64 +776,50 @@ final class TitleScopeHooks {
     }
 
     private void onOriginalOverrideApplied(String mediaId, Object alias) {
+        WeakReference<Collection2AlbumSession> sessionRef = collection2SessionByMediaId.get(mediaId);
+        if (sessionRef == null) {
+            return;
+        }
+        Collection2AlbumSession session = sessionRef.get();
         BridgeHandles handles = bridgeHandles;
-        if (handles == null) {
+        if (session == null || handles == null) {
+            return;
+        }
+        Object vm = session.viewModelRef.get();
+        if (vm == null) {
             return;
         }
 
-        // 1. collection2 album session update
-        WeakReference<Collection2AlbumSession> sessionRef = collection2SessionByMediaId.get(mediaId);
-        Collection2AlbumSession session = sessionRef != null ? sessionRef.get() : null;
-        if (session != null) {
-            Object vm = session.viewModelRef.get();
-            if (vm != null) {
-                String sig = aliasSignature(alias);
-                String prevSig = session.lastAppliedSignatureById.get(mediaId);
-                if (!sig.equals(prevSig)) {
-                    boolean isAlbum = mediaId.equals(session.albumMediaId);
-                    Object entity = isAlbum
-                            ? session.albumEntityRef.get()
-                            : (session.trackEntitiesById.get(mediaId) != null
-                                ? session.trackEntitiesById.get(mediaId).get()
-                                : null);
-                    if (entity != null) {
-                        applyAliasToEntityAttributes(entity, alias, isAlbum);
-                    }
-                    handles.applyAliasToEntityRefs(mediaId, alias);
-                    session.lastAppliedSignatureById.put(mediaId, sig);
-                    albumTriggerCount.incrementAndGet();
-                    scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
-                }
+        String sig = aliasSignature(alias);
+        String prevSig = session.lastAppliedSignatureById.get(mediaId);
+        if (!sig.equals(prevSig)) {
+            boolean isAlbum = mediaId.equals(session.albumMediaId);
+            Object entity = isAlbum
+                    ? session.albumEntityRef.get()
+                    : (session.trackEntitiesById.get(mediaId) != null
+                        ? session.trackEntitiesById.get(mediaId).get()
+                        : null);
+            if (entity != null) {
+                applyAliasToEntityAttributes(entity, alias, isAlbum);
+            }
+            handles.applyAliasToEntityRefs(mediaId, alias);
+            session.lastAppliedSignatureById.put(mediaId, sig);
+            albumTriggerCount.incrementAndGet();
+            scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
+        }
 
-                if (!mediaId.equals(session.albumMediaId)
-                        && session.albumMediaId != null
-                        && session.headerTriggered.compareAndSet(false, true)) {
-                    String language = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
-                    triggerAlbumHeaderResolution(handles, session.albumMediaId, language);
+        if (!mediaId.equals(session.albumMediaId)
+                && session.albumMediaId != null
+                && session.headerTriggered.compareAndSet(false, true)) {
+            String language = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+            if (!handles.hasOriginalMetadata(session.albumMediaId)) {
+                if (language != null && !language.trim().isEmpty()) {
+                    handles.rememberOriginalLanguageForArtist(session.albumMediaId, language);
                 }
-                return;
+                albumTriggerCount.incrementAndGet();
+                handles.ensureOverride(session.albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
             }
         }
-
-        // 2. Legacy Epoxy album header联动 fallback
-        String legacyAlbumId = legacyTrackToAlbumMediaId.get(mediaId);
-        if (legacyAlbumId != null
-                && !legacyAlbumId.equals(mediaId)
-                && triggeredLegacyAlbumHeaderIds.add(legacyAlbumId)) {
-            String language = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
-            triggerAlbumHeaderResolution(handles, legacyAlbumId, language);
-        }
-    }
-
-    private void triggerAlbumHeaderResolution(BridgeHandles handles, String albumMediaId, String language) {
-        if (handles.hasOriginalMetadata(albumMediaId)) {
-            return;
-        }
-        if (language != null && !language.trim().isEmpty()) {
-            handles.rememberOriginalLanguageForArtist(albumMediaId, language);
-        }
-        albumTriggerCount.incrementAndGet();
-        handles.ensureOverride(albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
     }
 
     private void scheduleCollection2Refresh(
@@ -1111,36 +885,6 @@ final class TitleScopeHooks {
         return (title == null ? "" : title) + "|" + (artist == null ? "" : artist) + "|" + (album == null ? "" : album);
     }
 
-    // -------------------------------------------------------------------------
-    // One-time Bridge Capture & Pre-warmed Cache Eviction
-    // -------------------------------------------------------------------------
-
-    private void captureBridgeFromLibraryHooks(Object libraryHooks) {
-        Object host = AmppReflect.getFieldFast(libraryHooksHostField, libraryHooks);
-        if (host != null) {
-            captureBridgeFromHost(host);
-        }
-    }
-
-    private void captureBridgeFromResolutionCoordinator(Object coordinator) {
-        Object host = AmppReflect.getFieldFast(resolutionCoordHostField, coordinator);
-        if (host != null) {
-            captureBridgeFromHost(host);
-        }
-    }
-
-    private void captureBridgeFromAppCoordinator(Object appCoordinator) {
-        Object coord = AmppReflect.getFieldFast(appCoordResolutionCoordField, appCoordinator);
-        if (coord != null) {
-            captureBridgeFromResolutionCoordinator(coord);
-            return;
-        }
-        Object libHooks = AmppReflect.getFieldFast(appCoordLibraryHooksField, appCoordinator);
-        if (libHooks != null) {
-            captureBridgeFromLibraryHooks(libHooks);
-        }
-    }
-
     private void captureBridgeFromHost(Object host) {
         if (bridgeCaptured || host == null) {
             return;
@@ -1155,7 +899,7 @@ final class TitleScopeHooks {
             }
             BridgeHandles handles = BridgeHandles.create(bridge, context);
             if (handles != null) {
-                purgeDisallowedCachedEntries(handles, configRef.get());
+                purgeLockFreeStoreMaps(handles, configRef.get());
                 this.bridgeHandles = handles;
                 this.bridgeCaptured = true;
                 context.log("Captured HleMetadataSurfaceBridge successfully", null);
@@ -1181,50 +925,34 @@ final class TitleScopeHooks {
         return null;
     }
 
-    private void purgeDisallowedCachedEntries(BridgeHandles handles, ScopeConfig cfg) {
+    private void purgeLockFreeStoreMaps(BridgeHandles handles, ScopeConfig cfg) {
         if (!cfg.filterCachedAliases) {
             return;
         }
         int purged = 0;
-        purged += purgeAliasMap(handles.storeOriginalMetadataMap, cfg);
-        purged += purgeAliasMap(handles.storeOriginalArtistMap, cfg);
-        purged += purgeAliasMap(handles.storeSharedOriginalArtistMap, cfg);
-        purged += purgeLanguageMap(handles.storeOriginalLanguageMap, cfg);
-        purged += purgeAliasMap(handles.resolverCacheMap, cfg);
-        purged += purgeLanguageMap(handles.resolverArtistLanguageMap, cfg);
+        purged += purgeConcurrentAliasMap(handles.storeOriginalMetadataMap, cfg);
+        purged += purgeConcurrentAliasMap(handles.storeOriginalArtistMap, cfg);
+        purged += purgeConcurrentAliasMap(handles.storeSharedOriginalArtistMap, cfg);
+        purged += purgeConcurrentLanguageMap(handles.storeOriginalLanguageMap, cfg);
         if (purged > 0) {
             blockedCount.addAndGet(purged);
-            context.log("Purged " + purged + " pre-warmed disallowed metadata entries", null);
+            context.log("Purged " + purged + " pre-warmed store entries", null);
         }
     }
 
-    private void evictSingleIdFromStore(BridgeHandles handles, String mediaId) {
-        if (handles == null || mediaId == null) {
-            return;
-        }
-        if (handles.storeOriginalMetadataMap != null) {
-            handles.storeOriginalMetadataMap.remove(mediaId);
-        }
-        if (handles.storeOriginalArtistMap != null) {
-            handles.storeOriginalArtistMap.remove(mediaId);
-        }
-    }
-
-    private int purgeAliasMap(Map<?, ?> map, ScopeConfig cfg) {
-        if (map == null) {
+    private int purgeConcurrentAliasMap(ConcurrentHashMap<?, ?> map, ScopeConfig cfg) {
+        if (map == null || map.isEmpty()) {
             return 0;
         }
         int removed = 0;
         try {
-            synchronized (map) {
-                Iterator<? extends Map.Entry<?, ?>> it = map.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<?, ?> entry = it.next();
-                    Object val = entry.getValue();
-                    if (val != null && !isAliasObjectAllowedFast(cfg, val)) {
-                        it.remove();
-                        removed++;
-                    }
+            Iterator<? extends Map.Entry<?, ?>> it = map.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<?, ?> entry = it.next();
+                Object val = entry.getValue();
+                if (val != null && !isAliasObjectAllowedFast(cfg, val)) {
+                    it.remove();
+                    removed++;
                 }
             }
         } catch (Throwable ignored) {
@@ -1232,52 +960,24 @@ final class TitleScopeHooks {
         return removed;
     }
 
-    private int purgeLanguageMap(Map<?, ?> map, ScopeConfig cfg) {
-        if (map == null) {
+    private int purgeConcurrentLanguageMap(ConcurrentHashMap<?, ?> map, ScopeConfig cfg) {
+        if (map == null || map.isEmpty()) {
             return 0;
         }
         int removed = 0;
         try {
-            synchronized (map) {
-                Iterator<? extends Map.Entry<?, ?>> it = map.entrySet().iterator();
-                while (it.hasNext()) {
-                    Map.Entry<?, ?> entry = it.next();
-                    Object val = entry.getValue();
-                    if (val instanceof String && !cfg.isLanguageAllowed((String) val)) {
-                        it.remove();
-                        removed++;
-                    }
+            Iterator<? extends Map.Entry<?, ?>> it = map.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<?, ?> entry = it.next();
+                Object val = entry.getValue();
+                if (val instanceof String && !cfg.isLanguageAllowed((String) val)) {
+                    it.remove();
+                    removed++;
                 }
             }
         } catch (Throwable ignored) {
         }
         return removed;
-    }
-
-    private boolean isLegacyAlbumRecentlyActive() {
-        if (activeLegacyControllerCount.get() > 0) {
-            return true;
-        }
-        long last = lastAlbumInteractionMs.get();
-        return last > 0L && (System.currentTimeMillis() - last) <= ALBUM_ACTIVITY_WINDOW_MS;
-    }
-
-    private String resolveAlbumMediaIdFromCollectionHooks(Object collectionHooks, Object controller) {
-        if (collectionHooks == null || controller == null || collectionAlbumBuildDataField == null) {
-            return null;
-        }
-        Object mapObj = AmppReflect.getFieldFast(collectionAlbumBuildDataField, collectionHooks);
-        if (!(mapObj instanceof Map<?, ?>)) {
-            return null;
-        }
-        Object buildData = ((Map<?, ?>) mapObj).get(controller);
-        if (buildData == null) {
-            return null;
-        }
-        if (buildDataMediaIdField == null) {
-            buildDataMediaIdField = AmppReflect.findFieldInHierarchy(buildData.getClass(), "mediaId");
-        }
-        return AmppReflect.getStringFieldFast(buildDataMediaIdField, buildData);
     }
 
     private static Object invokeSafe(Method m, Object target, Object... args) {
@@ -1354,12 +1054,10 @@ final class TitleScopeHooks {
         final Method surfaceMarkVisibleMethod;
         final Method storeHasOriginalMethod;
 
-        final Map<?, ?> storeOriginalMetadataMap;
-        final Map<?, ?> storeOriginalArtistMap;
-        final Map<?, ?> storeSharedOriginalArtistMap;
-        final Map<?, ?> storeOriginalLanguageMap;
-        final Map<?, ?> resolverCacheMap;
-        final Map<?, ?> resolverArtistLanguageMap;
+        final ConcurrentHashMap<?, ?> storeOriginalMetadataMap;
+        final ConcurrentHashMap<?, ?> storeOriginalArtistMap;
+        final ConcurrentHashMap<?, ?> storeSharedOriginalArtistMap;
+        final ConcurrentHashMap<?, ?> storeOriginalLanguageMap;
 
         final Object priorityActivePage;
         final Object priorityVisible;
@@ -1384,12 +1082,10 @@ final class TitleScopeHooks {
                 Method libApplyAliasMethod,
                 Method surfaceMarkVisibleMethod,
                 Method storeHasOriginalMethod,
-                Map<?, ?> storeOriginalMetadataMap,
-                Map<?, ?> storeOriginalArtistMap,
-                Map<?, ?> storeSharedOriginalArtistMap,
-                Map<?, ?> storeOriginalLanguageMap,
-                Map<?, ?> resolverCacheMap,
-                Map<?, ?> resolverArtistLanguageMap,
+                ConcurrentHashMap<?, ?> storeOriginalMetadataMap,
+                ConcurrentHashMap<?, ?> storeOriginalArtistMap,
+                ConcurrentHashMap<?, ?> storeSharedOriginalArtistMap,
+                ConcurrentHashMap<?, ?> storeOriginalLanguageMap,
                 Object priorityActivePage,
                 Object priorityVisible,
                 Object modeOriginalFirst,
@@ -1416,8 +1112,6 @@ final class TitleScopeHooks {
             this.storeOriginalArtistMap = storeOriginalArtistMap;
             this.storeSharedOriginalArtistMap = storeSharedOriginalArtistMap;
             this.storeOriginalLanguageMap = storeOriginalLanguageMap;
-            this.resolverCacheMap = resolverCacheMap;
-            this.resolverArtistLanguageMap = resolverArtistLanguageMap;
             this.priorityActivePage = priorityActivePage;
             this.priorityVisible = priorityVisible;
             this.modeOriginalFirst = modeOriginalFirst;
@@ -1440,8 +1134,6 @@ final class TitleScopeHooks {
                         AmppReflect.findFieldInHierarchy(bridgeCls, "surfaceRuntime"), bridge);
                 Object store = AmppReflect.getFieldFast(
                         AmppReflect.findFieldInHierarchy(bridgeCls, "metadataStore"), bridge);
-                Object resolver = AmppReflect.getFieldFast(
-                        AmppReflect.findFieldInHierarchy(bridgeCls, "catalogResolver"), bridge);
                 Object runtimeObj = AmppReflect.getFieldFast(
                         AmppReflect.findFieldInHierarchy(bridgeCls, "runtime"), bridge);
 
@@ -1465,12 +1157,6 @@ final class TitleScopeHooks {
                 Class<?> modeCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ORIGINAL_RESOLUTION_MODE);
                 Class<?> kindCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_ENTITY_KIND);
 
-                Object pActivePage = AmppReflect.enumConstant(prioCls, "ACTIVE_PAGE");
-                Object pVisible = AmppReflect.enumConstant(prioCls, "VISIBLE");
-                Object mOriginalFirst = AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST");
-                Object kSong = AmppReflect.enumConstant(kindCls, "SONG");
-                Object kAlbum = AmppReflect.enumConstant(kindCls, "ALBUM");
-
                 return new BridgeHandles(
                         resCoord,
                         mediaCoord,
@@ -1488,17 +1174,15 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "applyAliasToEntityRefs", 2),
                         AmppReflect.findMethodInHierarchy(surfRt.getClass(), "markVisible", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "hasOriginalMetadata", 1),
-                        asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalMetadataOverrides"), store)),
-                        asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalArtistOverrides"), store)),
-                        asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "sharedOriginalArtistOverrides"), store)),
-                        asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalLanguageByArtistKey"), store)),
-                        resolver != null ? asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(resolver.getClass(), "cache"), resolver)) : null,
-                        resolver != null ? asMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(resolver.getClass(), "originalArtistLanguageCache"), resolver)) : null,
-                        pActivePage,
-                        pVisible,
-                        mOriginalFirst,
-                        kSong,
-                        kAlbum
+                        asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalMetadataOverrides"), store)),
+                        asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalArtistOverrides"), store)),
+                        asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "sharedOriginalArtistOverrides"), store)),
+                        asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "originalLanguageByArtistKey"), store)),
+                        AmppReflect.enumConstant(prioCls, "ACTIVE_PAGE"),
+                        AmppReflect.enumConstant(prioCls, "VISIBLE"),
+                        AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST"),
+                        AmppReflect.enumConstant(kindCls, "SONG"),
+                        AmppReflect.enumConstant(kindCls, "ALBUM")
                 );
             } catch (Throwable err) {
                 context.log("Failed to create BridgeHandles", err);
@@ -1506,8 +1190,8 @@ final class TitleScopeHooks {
             }
         }
 
-        private static Map<?, ?> asMap(Object obj) {
-            return obj instanceof Map<?, ?> ? (Map<?, ?>) obj : null;
+        private static ConcurrentHashMap<?, ?> asConcurrentMap(Object obj) {
+            return obj instanceof ConcurrentHashMap<?, ?> ? (ConcurrentHashMap<?, ?>) obj : null;
         }
 
         String entityCatalogId(Object entity, Object knownAttributes) {
