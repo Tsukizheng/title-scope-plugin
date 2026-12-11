@@ -1,4 +1,4 @@
-# 歌曲名修正范围与专辑优化（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
+# 歌曲名修正优化（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
 
 针对 **AM++ v1.7.3（Apple Music 7.1.0-1629 嵌入版）** 编写的 AM++ SDK v1 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
 
