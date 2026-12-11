@@ -4,7 +4,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewTreeObserver;
 
 import dev.amenhancer.plugin.api.AmppPlugin;
 import dev.amenhancer.plugin.api.PluginCall;
@@ -87,6 +86,8 @@ final class TitleScopeHooks {
             "com.apple.android.music.library.fragments.LibraryDetailsPageFragment";
     private static final String CLS_SAFE_RECYCLER_VIEW =
             "com.apple.android.music.common.recyclerview.SafeRecyclerView";
+    private static final String CLS_RECYCLER_VIEW =
+            "androidx.recyclerview.widget.RecyclerView";
     private static final String CLS_VIEW_DATA_BINDING =
             "androidx.databinding.ViewDataBinding";
     private static final String CLS_COLLECTION_ITEM_VIEW =
@@ -110,9 +111,12 @@ final class TitleScopeHooks {
     private static final long LIBRARY_SCAN_MAX_WAIT_MS = 450L;
     private static final long LIBRARY_REBIND_DEBOUNCE_MS = 120L;
     private static final int MAX_LIBRARY_VISIBLE_CHILDREN = 32;
-    private static final int MAX_LIBRARY_BATCH_IDS = 24;
+    private static final int MAX_LIBRARY_BATCH_IDS = 32;
     private static final int MAX_LIBRARY_BRIDGE_RETRIES = 3;
     private static final int MAX_LIBRARY_EMPTY_RETRIES = 3;
+    private static final long LIBRARY_RESCHEDULE_COOLDOWN_MS = 35_000L;
+    private static final int MAX_LIBRARY_SCHEDULE_ATTEMPTS = 2;
+    private static final long LIBRARY_VISIBLE_KEEPALIVE_MS = 1_200L;
     private static final Field[] EMPTY_FIELDS = new Field[0];
 
     private final PluginContext context;
@@ -157,6 +161,7 @@ final class TitleScopeHooks {
     private Method itemGetIdMethod;
     private Method itemGetAssetAdamIdMethod;
     private Method itemGetReportingAdamIdMethod;
+    private Method itemGetPersistentIdMethod;
     private Method itemSetTitleMethod;
     private Method itemSetArtistNameMethod;
     private Method itemSetCollectionNameMethod;
@@ -190,6 +195,8 @@ final class TitleScopeHooks {
 
     // Apple Music 7.1.0 LibraryDetailsPageFragment (资料库 - 歌曲 等) tracking
     private final Map<Object, LibraryDetailsSession> librarySessionsByFragment =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<ViewGroup, LibraryDetailsSession> librarySessionsByRecyclerView =
             Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<String, WeakReference<LibraryDetailsSession>> librarySessionByMediaId =
             new ConcurrentHashMap<>();
@@ -252,7 +259,9 @@ final class TitleScopeHooks {
         synchronized (librarySessionsByFragment) {
             for (LibraryDetailsSession session : librarySessionsByFragment.values()) {
                 if (session != null && !session.destroyed) {
-                    session.scheduledMediaIds.clear();
+                    session.lastScheduledAtMs.clear();
+                    session.scheduleAttempts.clear();
+                    session.lastVisibleKeepAliveAtMs = 0L;
                     session.lastAppliedSignatureByBinding.clear();
                     session.lastAppliedSignatureByMediaId.clear();
                     session.lastAppliedSignatureByItem.clear();
@@ -273,7 +282,7 @@ final class TitleScopeHooks {
         installLibraryDetailsHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.3 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.4 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
@@ -297,6 +306,7 @@ final class TitleScopeHooks {
         for (LibraryDetailsSession session : activeLibrarySessions) {
             detachSessionInternal(session);
         }
+        librarySessionsByRecyclerView.clear();
         librarySessionByMediaId.clear();
         for (int i = registrations.size() - 1; i >= 0; i--) {
             try {
@@ -400,6 +410,7 @@ final class TitleScopeHooks {
             itemGetIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getId", 0);
             itemGetAssetAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getAssetAdamId", 0);
             itemGetReportingAdamIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getReportingAdamId", 0);
+            itemGetPersistentIdMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "getPersistentId", 0);
             itemSetTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setTitle", 1);
             itemSetArtistNameMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setArtistName", 1);
             itemSetSubTitleMethod = AmppReflect.findMethodInHierarchy(baseContentItemCls, "setSubTitle", 1);
@@ -1160,6 +1171,40 @@ final class TitleScopeHooks {
         })) {
             libraryHookCount++;
         }
+
+        Class<?> recyclerCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
+        if (recyclerCls != null) {
+            Method setScrollStateMethod = AmppReflect.findMethodInHierarchy(recyclerCls, "setScrollState", 1);
+            if (setScrollStateMethod != null
+                    && setScrollStateMethod.getParameterTypes().length == 1
+                    && setScrollStateMethod.getParameterTypes()[0] == int.class
+                    && registerObserve(setScrollStateMethod, new PluginObserver() {
+                @Override
+                public void after(PluginObservation call) {
+                    try {
+                        if (call.getThrowable() != null || !configRef.get().optimizeLibrarySongs) {
+                            return;
+                        }
+                        Object receiver = call.getReceiver();
+                        if (!(receiver instanceof ViewGroup)) {
+                            return;
+                        }
+                        LibraryDetailsSession session = librarySessionsByRecyclerView.get(receiver);
+                        if (session == null || session.destroyed || session.isRebinding) {
+                            return;
+                        }
+                        Object[] args = call.getArguments();
+                        int state = (args != null && args.length > 0 && args[0] instanceof Integer)
+                                ? ((Integer) args[0]).intValue()
+                                : -1;
+                        requestLibraryScan(session, state != 0);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            })) {
+                libraryHookCount++;
+            }
+        }
     }
 
     private Handler getMainHandler() {
@@ -1218,7 +1263,7 @@ final class TitleScopeHooks {
             } catch (Throwable ignored) {
             }
         };
-        session.scrollListener = () -> {
+        session.scrollChangeListener = (v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
             try {
                 if (!session.destroyed && !session.isRebinding && configRef.get().optimizeLibrarySongs) {
                     requestLibraryScan(session, true);
@@ -1228,16 +1273,14 @@ final class TitleScopeHooks {
         };
 
         librarySessionsByFragment.put(fragment, session);
+        librarySessionsByRecyclerView.put(recyclerView, session);
 
         try {
             recyclerView.addOnLayoutChangeListener(session.layoutListener);
         } catch (Throwable ignored) {
         }
         try {
-            ViewTreeObserver vto = recyclerView.getViewTreeObserver();
-            if (vto != null && vto.isAlive()) {
-                vto.addOnScrollChangedListener(session.scrollListener);
-            }
+            recyclerView.setOnScrollChangeListener(session.scrollChangeListener);
         } catch (Throwable ignored) {
         }
 
@@ -1269,18 +1312,20 @@ final class TitleScopeHooks {
         }
         ViewGroup rv = session.recyclerViewRef.get();
         if (rv != null) {
+            synchronized (librarySessionsByRecyclerView) {
+                if (librarySessionsByRecyclerView.get(rv) == session) {
+                    librarySessionsByRecyclerView.remove(rv);
+                }
+            }
             if (session.layoutListener != null) {
                 try {
                     rv.removeOnLayoutChangeListener(session.layoutListener);
                 } catch (Throwable ignored) {
                 }
             }
-            if (session.scrollListener != null) {
+            if (session.scrollChangeListener != null) {
                 try {
-                    ViewTreeObserver vto = rv.getViewTreeObserver();
-                    if (vto != null && vto.isAlive()) {
-                        vto.removeOnScrollChangedListener(session.scrollListener);
-                    }
+                    rv.setOnScrollChangeListener(null);
                 } catch (Throwable ignored) {
                 }
             }
@@ -1358,7 +1403,9 @@ final class TitleScopeHooks {
 
         ScopeConfig cfg = configRef.get();
         int count = Math.min(childCount, MAX_LIBRARY_VISIBLE_CHILDREN);
+        long nowMs = System.currentTimeMillis();
         List<Object> bindingsToRebind = new ArrayList<>();
+        List<String> pendingVisibleIds = new ArrayList<>();
         Set<String> idsToResolve = new LinkedHashSet<>();
         WeakReference<LibraryDetailsSession> sessionRef = new WeakReference<>(session);
 
@@ -1385,20 +1432,39 @@ final class TitleScopeHooks {
             Object alias = handles.effectiveAlias(mediaId);
             if (alias != null && isAliasObjectAllowedFast(cfg, alias)) {
                 String sig = aliasSignature(alias);
-                boolean itemNeedsApply = !sig.equals(session.lastAppliedSignatureByItem.get(item));
-                boolean bindingNeedsRebind = !sig.equals(session.lastAppliedSignatureByBinding.get(binding));
+                String scopedSig = mediaId + ":" + sig;
+                boolean itemNeedsApply = !scopedSig.equals(session.lastAppliedSignatureByItem.get(item));
+                boolean bindingNeedsRebind = !scopedSig.equals(session.lastAppliedSignatureByBinding.get(binding));
                 if (itemNeedsApply) {
                     applyAliasToLibraryItem(handles, item, alias);
-                    session.lastAppliedSignatureByItem.put(item, sig);
+                    session.lastAppliedSignatureByItem.put(item, scopedSig);
                     session.lastAppliedSignatureByMediaId.put(mediaId, sig);
                 }
                 if (itemNeedsApply || bindingNeedsRebind) {
-                    session.lastAppliedSignatureByBinding.put(binding, sig);
+                    session.lastAppliedSignatureByBinding.put(binding, scopedSig);
                     session.lastAppliedSignatureByMediaId.put(mediaId, sig);
                     bindingsToRebind.add(binding);
                 }
-            } else if (idsToResolve.size() < MAX_LIBRARY_BATCH_IDS && session.scheduledMediaIds.add(mediaId)) {
-                idsToResolve.add(mediaId);
+            }
+
+            // Always schedule original song/album/artist resolution independently of partial
+            // artist-only/localized aliases until confirmed original metadata exists.
+            if (!handles.hasOriginalMetadata(mediaId)) {
+                pendingVisibleIds.add(mediaId);
+                if (idsToResolve.size() < MAX_LIBRARY_BATCH_IDS) {
+                    Integer prevAttemptsObj = session.scheduleAttempts.get(mediaId);
+                    int prevAttempts = prevAttemptsObj != null ? prevAttemptsObj.intValue() : 0;
+                    Long lastAtObj = session.lastScheduledAtMs.get(mediaId);
+                    long lastAtMs = lastAtObj != null ? lastAtObj.longValue() : 0L;
+                    if (shouldScheduleLibraryAttempt(prevAttempts, lastAtMs, nowMs)) {
+                        boolean allowSchedule = (prevAttempts == 0) || handles.shouldRequestOverride(mediaId);
+                        if (allowSchedule) {
+                            session.scheduleAttempts.put(mediaId, prevAttempts + 1);
+                            session.lastScheduledAtMs.put(mediaId, nowMs);
+                            idsToResolve.add(mediaId);
+                        }
+                    }
+                }
             }
         }
 
@@ -1422,9 +1488,14 @@ final class TitleScopeHooks {
 
         if (!idsToResolve.isEmpty()) {
             List<String> batch = new ArrayList<>(idsToResolve);
-            handles.markVisible(batch);
+            handles.markVisible(pendingVisibleIds.isEmpty() ? batch : pendingVisibleIds);
+            session.lastVisibleKeepAliveAtMs = nowMs;
             handles.schedule(batch, handles.priorityVisible, handles.modeOriginalFirst);
             libraryTriggerCount.incrementAndGet();
+        } else if (!pendingVisibleIds.isEmpty()
+                && nowMs - session.lastVisibleKeepAliveAtMs >= LIBRARY_VISIBLE_KEEPALIVE_MS) {
+            session.lastVisibleKeepAliveAtMs = nowMs;
+            handles.markVisible(pendingVisibleIds);
         }
     }
 
@@ -1492,7 +1563,7 @@ final class TitleScopeHooks {
                 if (eff != null && isAliasObjectAllowedFast(cfg, eff)) {
                     applyAliasToLibraryItem(handles, cachedItem, eff);
                     String sig = aliasSignature(eff);
-                    session.lastAppliedSignatureByItem.put(cachedItem, sig);
+                    session.lastAppliedSignatureByItem.put(cachedItem, id + ":" + sig);
                     session.lastAppliedSignatureByMediaId.put(id, sig);
                 }
             }
@@ -1506,6 +1577,7 @@ final class TitleScopeHooks {
         int count = Math.min(rv.getChildCount(), MAX_LIBRARY_VISIBLE_CHILDREN);
         int rebound = 0;
         boolean directUnavailable = (vdbInvalidateAllMethod == null || vdbExecutePendingMethod == null);
+        List<String> stillPendingVisibleIds = new ArrayList<>();
         session.isRebinding = true;
         try {
             for (int i = 0; i < count; i++) {
@@ -1519,17 +1591,21 @@ final class TitleScopeHooks {
                 if (mediaId == null) {
                     continue;
                 }
+                if (!handles.hasOriginalMetadata(mediaId)) {
+                    stillPendingVisibleIds.add(mediaId);
+                }
                 Object eff = handles.effectiveAlias(mediaId);
                 if (eff == null || !isAliasObjectAllowedFast(cfg, eff)) {
                     continue;
                 }
                 String sig = aliasSignature(eff);
+                String scopedSig = mediaId + ":" + sig;
                 if (drained.contains(mediaId)
-                        || !sig.equals(session.lastAppliedSignatureByItem.get(item))
-                        || !sig.equals(session.lastAppliedSignatureByBinding.get(binding))) {
+                        || !scopedSig.equals(session.lastAppliedSignatureByItem.get(item))
+                        || !scopedSig.equals(session.lastAppliedSignatureByBinding.get(binding))) {
                     applyAliasToLibraryItem(handles, item, eff);
-                    session.lastAppliedSignatureByItem.put(item, sig);
-                    session.lastAppliedSignatureByBinding.put(binding, sig);
+                    session.lastAppliedSignatureByItem.put(item, scopedSig);
+                    session.lastAppliedSignatureByBinding.put(binding, scopedSig);
                     session.lastAppliedSignatureByMediaId.put(mediaId, sig);
                     if (rebindViewDataBinding(binding)) {
                         rebound++;
@@ -1547,6 +1623,13 @@ final class TitleScopeHooks {
         }
         if (rebound > 0) {
             libraryTriggerCount.addAndGet(rebound);
+        }
+        if (!stillPendingVisibleIds.isEmpty()) {
+            long nowMs = System.currentTimeMillis();
+            if (nowMs - session.lastVisibleKeepAliveAtMs >= LIBRARY_VISIBLE_KEEPALIVE_MS) {
+                session.lastVisibleKeepAliveAtMs = nowMs;
+                handles.markVisible(stillPendingVisibleIds);
+            }
         }
     }
 
@@ -1657,42 +1740,79 @@ final class TitleScopeHooks {
         return modelArtistItemCls != null && modelArtistItemCls.isInstance(item);
     }
 
+    static boolean shouldScheduleLibraryAttempt(int prevAttempts, long lastAtMs, long nowMs) {
+        if (prevAttempts <= 0) {
+            return true;
+        }
+        if (prevAttempts >= MAX_LIBRARY_SCHEDULE_ATTEMPTS) {
+            return false;
+        }
+        return lastAtMs <= 0L || (nowMs - lastAtMs) >= LIBRARY_RESCHEDULE_COOLDOWN_MS;
+    }
+
+    static String selectCatalogMediaIdCandidate(
+            String subStoreId,
+            String rawId,
+            long assetAdamId,
+            long reportingAdamId,
+            long persistentId,
+            String hostMediaId
+    ) {
+        String persistentStr = persistentId > 0L ? String.valueOf(persistentId) : null;
+        if (isCatalogIdCandidate(subStoreId, persistentStr)) {
+            return subStoreId.trim();
+        }
+        if (assetAdamId > 0L) {
+            String s = String.valueOf(assetAdamId);
+            if (!s.equals(persistentStr)) {
+                return s;
+            }
+        }
+        if (reportingAdamId > 0L) {
+            String s = String.valueOf(reportingAdamId);
+            if (!s.equals(persistentStr)) {
+                return s;
+            }
+        }
+        if (isCatalogIdCandidate(rawId, persistentStr)) {
+            return rawId.trim();
+        }
+        if (isCatalogIdCandidate(hostMediaId, persistentStr)) {
+            return hostMediaId.trim();
+        }
+        return null;
+    }
+
+    private static boolean isCatalogIdCandidate(String candidate, String persistentStr) {
+        if (!isPositiveDigits(candidate)) {
+            return false;
+        }
+        String trimmed = candidate.trim();
+        return persistentStr == null || !trimmed.equals(persistentStr);
+    }
+
     private String resolveContentItemCatalogMediaId(BridgeHandles handles, Object item) {
-        String catalogId = null;
+        Object subStoreObj = invokeSafe(itemGetSubscriptionStoreIdMethod, item);
+        String subStoreId = subStoreObj instanceof String ? (String) subStoreObj : null;
+        Object rawIdObj = invokeSafe(itemGetIdMethod, item);
+        String rawId = rawIdObj instanceof String ? (String) rawIdObj : null;
+        Object assetObj = invokeSafe(itemGetAssetAdamIdMethod, item);
+        long assetAdamId = assetObj instanceof Long ? ((Long) assetObj).longValue() : 0L;
+        Object reportingObj = invokeSafe(itemGetReportingAdamIdMethod, item);
+        long reportingAdamId = reportingObj instanceof Long ? ((Long) reportingObj).longValue() : 0L;
+        Object persistentObj = invokeSafe(itemGetPersistentIdMethod, item);
+        long persistentId = persistentObj instanceof Long ? ((Long) persistentObj).longValue() : 0L;
 
-        Object subStoreId = invokeSafe(itemGetSubscriptionStoreIdMethod, item);
-        if (subStoreId instanceof String && isPositiveDigits((String) subStoreId)) {
-            catalogId = ((String) subStoreId).trim();
+        String direct = selectCatalogMediaIdCandidate(
+                subStoreId, rawId, assetAdamId, reportingAdamId, persistentId, null
+        );
+        if (direct != null) {
+            return direct;
         }
-        if (catalogId == null) {
-            Object rawId = invokeSafe(itemGetIdMethod, item);
-            if (rawId instanceof String && isPositiveDigits((String) rawId)) {
-                catalogId = ((String) rawId).trim();
-            }
-        }
-        if (catalogId == null) {
-            Object assetAdamId = invokeSafe(itemGetAssetAdamIdMethod, item);
-            if (assetAdamId instanceof Long && ((Long) assetAdamId).longValue() > 0L) {
-                catalogId = String.valueOf(assetAdamId);
-            }
-        }
-        if (catalogId == null) {
-            Object reportingAdamId = invokeSafe(itemGetReportingAdamIdMethod, item);
-            if (reportingAdamId instanceof Long && ((Long) reportingAdamId).longValue() > 0L) {
-                catalogId = String.valueOf(reportingAdamId);
-            }
-        }
-
-        if (catalogId == null) {
-            return null;
-        }
-        if (handles != null) {
-            String hostMediaId = handles.contentItemMediaId(item);
-            if (isPositiveDigits(hostMediaId)) {
-                return hostMediaId.trim();
-            }
-        }
-        return catalogId;
+        String hostMediaId = handles != null ? handles.contentItemMediaId(item) : null;
+        return selectCatalogMediaIdCandidate(
+                subStoreId, rawId, assetAdamId, reportingAdamId, persistentId, hostMediaId
+        );
     }
 
     private void applyAliasToLibraryItem(BridgeHandles handles, Object item, Object alias) {
@@ -1705,6 +1825,27 @@ final class TitleScopeHooks {
 
         if (handles != null && handles.applierApplyPlaybackItemMethod != null) {
             handles.applyAliasToPlaybackItem(item, alias, false);
+        }
+
+        if (modelArtistItemCls != null && modelArtistItemCls.isInstance(item)) {
+            String targetArtistTitle = !isBlank(artist) ? artist : title;
+            if (!isBlank(targetArtistTitle)) {
+                invokeSafe(itemSetTitleMethod, item, targetArtistTitle);
+            }
+            if (!isBlank(artist)) {
+                invokeSafe(itemSetArtistNameMethod, item, artist);
+            }
+        } else if (modelAlbumCls != null && modelAlbumCls.isInstance(item)) {
+            String targetAlbumTitle = !isBlank(album) ? album : title;
+            if (!isBlank(targetAlbumTitle)) {
+                invokeSafe(itemSetTitleMethod, item, targetAlbumTitle);
+            }
+            if (!isBlank(artist)) {
+                invokeSafe(itemSetArtistNameMethod, item, artist);
+            }
+            if (!isBlank(album)) {
+                invokeSafe(itemSetCollectionNameMethod, item, album);
+            }
         } else {
             if (!isBlank(title)) {
                 invokeSafe(itemSetTitleMethod, item, title);
@@ -1860,6 +2001,22 @@ final class TitleScopeHooks {
                 this.bridgeHandles = handles;
                 this.bridgeCaptured = true;
                 context.log("Captured HleMetadataSurfaceBridge successfully", null);
+                final List<LibraryDetailsSession> activeSessions;
+                synchronized (librarySessionsByFragment) {
+                    activeSessions = new ArrayList<>(librarySessionsByFragment.values());
+                }
+                if (!activeSessions.isEmpty()) {
+                    handles.mainHandler.post(() -> {
+                        for (LibraryDetailsSession session : activeSessions) {
+                            try {
+                                if (!session.destroyed && configRef.get().optimizeLibrarySongs) {
+                                    requestLibraryScan(session, false);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    });
+                }
             }
         }
     }
@@ -1992,11 +2149,12 @@ final class TitleScopeHooks {
         final WeakReference<Object> fragmentRef;
         final WeakReference<ViewGroup> recyclerViewRef;
         View.OnLayoutChangeListener layoutListener;
-        ViewTreeObserver.OnScrollChangedListener scrollListener;
+        View.OnScrollChangeListener scrollChangeListener;
         Runnable scanRunnable;
         Runnable rebindRunnable;
         final Map<String, WeakReference<Object>> itemsByMediaId = new ConcurrentHashMap<>();
-        final Set<String> scheduledMediaIds = ConcurrentHashMap.newKeySet();
+        final Map<String, Long> lastScheduledAtMs = new ConcurrentHashMap<>();
+        final Map<String, Integer> scheduleAttempts = new ConcurrentHashMap<>();
         final Map<Object, String> registeredItems = Collections.synchronizedMap(new WeakHashMap<>());
         final Map<Object, String> lastAppliedSignatureByItem = Collections.synchronizedMap(new WeakHashMap<>());
         final Map<Object, String> lastAppliedSignatureByBinding = Collections.synchronizedMap(new WeakHashMap<>());
@@ -2005,6 +2163,7 @@ final class TitleScopeHooks {
         final AtomicBoolean scanScheduled = new AtomicBoolean(false);
         final AtomicBoolean rebindScheduled = new AtomicBoolean(false);
         volatile long firstDeferredScanAtMs = 0L;
+        volatile long lastVisibleKeepAliveAtMs = 0L;
         volatile int bridgeRetryCount = 0;
         volatile int emptyChildrenRetryCount = 0;
         volatile boolean isRebinding = false;
@@ -2054,6 +2213,7 @@ final class TitleScopeHooks {
         final Method resScheduleMethod;
         final Method resEnsureOverrideMethod;
         final Method resEffectiveAliasMethod;
+        final Method resShouldRequestOverrideMethod;
         final Method resRememberLangMethod;
         final Method mediaEntityCatalogIdMethod;
         final Method mediaRegisterLibraryEntityMethod;
@@ -2089,6 +2249,7 @@ final class TitleScopeHooks {
                 Method resScheduleMethod,
                 Method resEnsureOverrideMethod,
                 Method resEffectiveAliasMethod,
+                Method resShouldRequestOverrideMethod,
                 Method resRememberLangMethod,
                 Method mediaEntityCatalogIdMethod,
                 Method mediaRegisterLibraryEntityMethod,
@@ -2121,6 +2282,7 @@ final class TitleScopeHooks {
             this.resScheduleMethod = resScheduleMethod;
             this.resEnsureOverrideMethod = resEnsureOverrideMethod;
             this.resEffectiveAliasMethod = resEffectiveAliasMethod;
+            this.resShouldRequestOverrideMethod = resShouldRequestOverrideMethod;
             this.resRememberLangMethod = resRememberLangMethod;
             this.mediaEntityCatalogIdMethod = mediaEntityCatalogIdMethod;
             this.mediaRegisterLibraryEntityMethod = mediaRegisterLibraryEntityMethod;
@@ -2213,6 +2375,7 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "schedule", 3),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "ensureOverride", 4),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "effectiveAlias", 1),
+                        AmppReflect.findMethodInHierarchy(resCoord.getClass(), "shouldRequestOverride", 1),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "rememberOriginalLanguageForArtist", 2),
                         AmppReflect.findMethodInHierarchy(mediaCoord.getClass(), "entityCatalogId", 2),
                         AmppReflect.findMethodInHierarchy(mediaCoord.getClass(), "registerLibraryEntity", 6),
@@ -2304,6 +2467,14 @@ final class TitleScopeHooks {
 
         Object effectiveAlias(String mediaId) {
             return invokeSafe(resEffectiveAliasMethod, resolutionCoordinator, mediaId);
+        }
+
+        boolean shouldRequestOverride(String mediaId) {
+            if (resShouldRequestOverrideMethod == null) {
+                return true;
+            }
+            Object res = invokeSafe(resShouldRequestOverrideMethod, resolutionCoordinator, mediaId);
+            return !(res instanceof Boolean) || ((Boolean) res).booleanValue();
         }
 
         void markVisible(Collection<String> mediaIds) {
