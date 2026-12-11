@@ -80,7 +80,7 @@ final class ScopeSettingsView {
                 configRef.get().allowJapanese,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withAllowJapanese(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withAllowJapanese(checked))
         );
         addDivider(uiContext, langCard, dividerColor);
         addSwitchRow(
@@ -91,7 +91,7 @@ final class ScopeSettingsView {
                 configRef.get().allowKorean,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withAllowKorean(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withAllowKorean(checked))
         );
         addDivider(uiContext, langCard, dividerColor);
         addSwitchRow(
@@ -102,7 +102,7 @@ final class ScopeSettingsView {
                 configRef.get().allowChinese,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withAllowChinese(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withAllowChinese(checked))
         );
         addDivider(uiContext, langCard, dividerColor);
         addSwitchRow(
@@ -113,7 +113,7 @@ final class ScopeSettingsView {
                 configRef.get().allowOtherNonLatin,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withAllowOtherNonLatin(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withAllowOtherNonLatin(checked))
         );
         contentColumn.addView(langCard);
 
@@ -128,7 +128,7 @@ final class ScopeSettingsView {
                 configRef.get().romajiOnly,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withRomajiOnly(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withRomajiOnly(checked))
         );
         addDivider(uiContext, filterCard, dividerColor);
         addSwitchRow(
@@ -139,7 +139,7 @@ final class ScopeSettingsView {
                 configRef.get().filterCachedAliases,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withFilterCachedAliases(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withFilterCachedAliases(checked))
         );
         contentColumn.addView(filterCard);
 
@@ -154,7 +154,7 @@ final class ScopeSettingsView {
                 configRef.get().optimizeAlbumPage,
                 titleColor,
                 summaryColor,
-                checked -> updateConfig(uiContext, runtime, configRef, configRef.get().withOptimizeAlbumPage(checked))
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeAlbumPage(checked))
         );
         contentColumn.addView(albumCard);
 
@@ -166,7 +166,8 @@ final class ScopeSettingsView {
         footer.setText(
                 "说明：语言白名单、罗马音过滤与缓存过滤即时生效（若列表已渲染，切换页面或重进生效）。"
                         + "本插件配合 AM++“歌曲名显示修正 -> 歌曲原地区”模式使用。\n"
-                        + "宿主版本：" + runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")\n"
+                        + "宿主版本：" + runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")"
+                        + " · 专辑桥接：" + (hooks.isBridgeReady() ? "已就绪" : "待初始化") + "\n"
                         + "已挂载 Hook：" + hooks.getInstalledHookCount()
                         + "（语言:" + hooks.getLangHookCount()
                         + " · 缓存/艺人:" + hooks.getCacheHookCount()
@@ -187,9 +188,13 @@ final class ScopeSettingsView {
             Context uiContext,
             PluginContext runtime,
             AtomicReference<ScopeConfig> configRef,
+            TitleScopeHooks hooks,
             ScopeConfig updated
     ) {
         configRef.set(updated);
+        if (hooks != null) {
+            hooks.onConfigChanged();
+        }
         File dataDir = runtime.getDataDirectory();
         try {
             ScopeConfig.save(dataDir, updated);

@@ -7,6 +7,8 @@ import java.util.List;
 
 /**
  * Reflection utilities for inspecting AM++ internal classes and Kotlin-mangled internal methods.
+ * Heavy lookup methods are intended for one-time setup during {@code onLoad} or bridge capture;
+ * hot hook callbacks must reuse pre-cached {@link Field} and {@link Method} handles.
  */
 final class AmppReflect {
     private AmppReflect() {
@@ -67,20 +69,31 @@ final class AmppReflect {
         return matches.isEmpty() ? null : matches.get(0);
     }
 
-    static Method findNoArgMethod(Class<?> owner, String baseName) {
-        return findMethod(owner, baseName, 0);
-    }
-
-    static Object getFieldOrNull(Object instance, String fieldName) {
-        if (instance == null || fieldName == null) {
+    static Method findMethodInHierarchy(Class<?> owner, String baseName, int paramCount) {
+        if (owner == null || baseName == null) {
             return null;
         }
-        Class<?> current = instance.getClass();
+        Class<?> current = owner;
+        while (current != null && current != Object.class) {
+            Method match = findMethod(current, baseName, paramCount);
+            if (match != null) {
+                return match;
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    static Field findFieldInHierarchy(Class<?> owner, String fieldName) {
+        if (owner == null || fieldName == null) {
+            return null;
+        }
+        Class<?> current = owner;
         while (current != null && current != Object.class) {
             try {
                 Field f = current.getDeclaredField(fieldName);
                 f.setAccessible(true);
-                return f.get(instance);
+                return f;
             } catch (NoSuchFieldException ignored) {
                 current = current.getSuperclass();
             } catch (Throwable ignored) {
@@ -90,31 +103,20 @@ final class AmppReflect {
         return null;
     }
 
-    static Object callNoArgOrNull(Object instance, String methodName) {
-        if (instance == null || methodName == null) {
+    static Object getFieldFast(Field field, Object instance) {
+        if (field == null || instance == null) {
             return null;
         }
-        Class<?> current = instance.getClass();
-        while (current != null && current != Object.class) {
-            Method m = findNoArgMethod(current, methodName);
-            if (m != null) {
-                try {
-                    return m.invoke(instance);
-                } catch (Throwable ignored) {
-                    return null;
-                }
-            }
-            current = current.getSuperclass();
+        try {
+            return field.get(instance);
+        } catch (Throwable ignored) {
+            return null;
         }
-        return null;
     }
 
-    static String readStringProperty(Object instance, String getterName, String fieldName) {
-        Object value = callNoArgOrNull(instance, getterName);
-        if (value == null) {
-            value = getFieldOrNull(instance, fieldName);
-        }
-        return value instanceof String ? (String) value : null;
+    static String getStringFieldFast(Field field, Object instance) {
+        Object v = getFieldFast(field, instance);
+        return v instanceof String ? (String) v : null;
     }
 
     static Object enumConstant(Class<?> enumClass, String constantName) {
