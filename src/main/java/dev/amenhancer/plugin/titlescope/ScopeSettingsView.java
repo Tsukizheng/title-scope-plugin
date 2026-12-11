@@ -166,8 +166,13 @@ final class ScopeSettingsView {
         footer.setText(
                 "说明：语言白名单、罗马音过滤与缓存过滤即时生效（若列表已渲染，切换页面或重进生效）。"
                         + "本插件配合 AM++“歌曲名显示修正 -> 歌曲原地区”模式使用。\n"
-                        + "宿主版本：" + runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")"
-                        + " · 已挂载 Hook：" + hooks.getInstalledHookCount()
+                        + "宿主版本：" + runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")\n"
+                        + "已挂载 Hook：" + hooks.getInstalledHookCount()
+                        + "（语言:" + hooks.getLangHookCount()
+                        + " · 缓存/艺人:" + hooks.getCacheHookCount()
+                        + " · 专辑:" + hooks.getAlbumHookCount() + "）\n"
+                        + "本次运行统计：拦截非白名单 " + hooks.getBlockedCount()
+                        + " 次 · 专辑优化触发 " + hooks.getAlbumTriggerCount() + " 次"
         );
         contentColumn.addView(footer);
 

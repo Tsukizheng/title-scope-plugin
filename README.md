@@ -29,7 +29,7 @@
    git push -u origin main
    ```
 2. 打开 GitHub 仓库的 **Actions** 标签页，等待 `Build AM++ Title Scope Plugin` 工作流运行完成（也可点击 **Run workflow** 手动触发）。
-3. 在工作流运行结果底部的 **Artifacts** 中下载 `title-scope-plugin`（解压外层下载压缩包后，里面即是可直接导入 AM++ 的 `title-scope-plugin.zip`）。
+3. 在工作流运行结果底部的 **Artifacts** 中下载 `title-scope-plugin`，下载得到的 `title-scope-plugin.zip` 根目录已直接包含 `plugin.json` 与 `code.jar`，**无需解压**，可直接在 AM++ 中导入。
 
 ### 方式二：本地打包
 
