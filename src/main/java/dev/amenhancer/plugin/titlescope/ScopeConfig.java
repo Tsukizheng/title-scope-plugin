@@ -260,7 +260,13 @@ public final class ScopeConfig {
         }
         File target = new File(dataDir, FILE_NAME);
         File temp = new File(dataDir, FILE_NAME + ".tmp");
-        byte[] bytes = config.toJson().toString(2).getBytes(StandardCharsets.UTF_8);
+        String serialized;
+        try {
+            serialized = config.toJson().toString(2);
+        } catch (org.json.JSONException e) {
+            serialized = config.toJson().toString();
+        }
+        byte[] bytes = serialized.getBytes(StandardCharsets.UTF_8);
         try (FileOutputStream out = new FileOutputStream(temp)) {
             out.write(bytes);
             out.getFD().sync();
