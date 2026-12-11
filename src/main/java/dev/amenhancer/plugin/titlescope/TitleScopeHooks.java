@@ -112,7 +112,8 @@ final class TitleScopeHooks {
     private static final int MAX_LIBRARY_VISIBLE_CHILDREN = 32;
     private static final int MAX_LIBRARY_BATCH_IDS = 24;
     private static final int MAX_LIBRARY_BRIDGE_RETRIES = 3;
-    private static final Object NO_BINDING_ITEM_FIELD = new Object();
+    private static final int MAX_LIBRARY_EMPTY_RETRIES = 3;
+    private static final Field[] EMPTY_FIELDS = new Field[0];
 
     private final PluginContext context;
     private final AtomicReference<ScopeConfig> configRef;
@@ -162,7 +163,7 @@ final class TitleScopeHooks {
     private Method itemSetSubTitleMethod;
     private Method itemNotifyChangeMethod;
     private Field songSubTitleField;
-    private final ConcurrentHashMap<Class<?>, Object> bindingItemFieldCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Class<?>, Field[]> bindingCandidateFieldsCache = new ConcurrentHashMap<>();
 
     // Pre-cached AM++ host-container fields for one-time bridge capture
     private Field appCoordResolutionCoordField;
@@ -272,11 +273,16 @@ final class TitleScopeHooks {
         installLibraryDetailsHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.2 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.3 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
-                        + ", lib=" + libraryHookCount + ")",
+                        + ", lib=" + libraryHookCount
+                        + ", vdbGet=" + (vdbGetBindingMethod != null)
+                        + ", vdbInv=" + (vdbInvalidateAllMethod != null)
+                        + ", vdbExec=" + (vdbExecutePendingMethod != null)
+                        + ", libRv=" + (libFragRecyclerField != null)
+                        + ")",
                 null
         );
     }
@@ -301,7 +307,7 @@ final class TitleScopeHooks {
         registrations.clear();
         collection2SessionsByVm.clear();
         collection2SessionByMediaId.clear();
-        bindingItemFieldCache.clear();
+        bindingCandidateFieldsCache.clear();
         bridgeHandles = null;
         bridgeCaptured = false;
     }
@@ -1244,15 +1250,12 @@ final class TitleScopeHooks {
             return;
         }
         detachSessionInternal(session);
-        WeakReference<LibraryDetailsSession> expectedRef = new WeakReference<>(session);
         for (String mediaId : session.itemsByMediaId.keySet()) {
             WeakReference<LibraryDetailsSession> cur = librarySessionByMediaId.get(mediaId);
             if (cur != null && cur.get() == session) {
                 librarySessionByMediaId.remove(mediaId, cur);
             }
         }
-        // expectedRef intentionally unused beyond clarity; removed by value check above.
-        expectedRef.clear();
     }
 
     private void detachSessionInternal(LibraryDetailsSession session) {
@@ -1336,8 +1339,25 @@ final class TitleScopeHooks {
             return;
         }
 
+        int childCount = rv.getChildCount();
+        if (childCount == 0) {
+            if (session.emptyChildrenRetryCount < MAX_LIBRARY_EMPTY_RETRIES) {
+                session.emptyChildrenRetryCount++;
+                getMainHandler().postDelayed(() -> {
+                    try {
+                        if (!session.destroyed && configRef.get().optimizeLibrarySongs) {
+                            requestLibraryScan(session, false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }, 450L);
+            }
+            return;
+        }
+        session.emptyChildrenRetryCount = 0;
+
         ScopeConfig cfg = configRef.get();
-        int count = Math.min(rv.getChildCount(), MAX_LIBRARY_VISIBLE_CHILDREN);
+        int count = Math.min(childCount, MAX_LIBRARY_VISIBLE_CHILDREN);
         List<Object> bindingsToRebind = new ArrayList<>();
         Set<String> idsToResolve = new LinkedHashSet<>();
         WeakReference<LibraryDetailsSession> sessionRef = new WeakReference<>(session);
@@ -1534,41 +1554,91 @@ final class TitleScopeHooks {
         if (child == null || vdbGetBindingMethod == null) {
             return null;
         }
-        return invokeSafe(vdbGetBindingMethod, null, child);
+        return invokeStaticSafe(vdbGetBindingMethod, child);
     }
 
     private Object extractCollectionItemFromBinding(Object binding) {
         if (binding == null || collectionItemViewCls == null) {
             return null;
         }
-        Class<?> bindingClass = binding.getClass();
-        Object cached = bindingItemFieldCache.get(bindingClass);
-        if (cached == null) {
-            Field found = findCollectionItemField(bindingClass);
-            cached = (found != null) ? found : NO_BINDING_ITEM_FIELD;
-            bindingItemFieldCache.putIfAbsent(bindingClass, cached);
+        Object direct = extractDirectCollectionItemField(binding);
+        if (direct != null) {
+            return direct;
         }
-        if (!(cached instanceof Field)) {
+        if (viewDataBindingCls == null) {
             return null;
         }
-        return AmppReflect.getFieldFast((Field) cached, binding);
+        // Handle composite layouts (e.g. medium_list_c3_item_0) wrapping a nested ViewDataBinding.
+        Field[] candidates = getBindingCandidateFields(binding.getClass());
+        for (Field f : candidates) {
+            if (f.getType() != Object.class && !viewDataBindingCls.isAssignableFrom(f.getType())) {
+                continue;
+            }
+            Object nested = AmppReflect.getFieldFast(f, binding);
+            if (nested != null && nested != binding && viewDataBindingCls.isInstance(nested)) {
+                Object nestedItem = extractDirectCollectionItemField(nested);
+                if (nestedItem != null) {
+                    return nestedItem;
+                }
+            }
+        }
+        return null;
     }
 
-    private Field findCollectionItemField(Class<?> bindingClass) {
+    private Object extractDirectCollectionItemField(Object binding) {
+        if (binding == null || collectionItemViewCls == null) {
+            return null;
+        }
+        Field[] candidates = getBindingCandidateFields(binding.getClass());
+        for (Field f : candidates) {
+            Object val = AmppReflect.getFieldFast(f, binding);
+            if (val != null && collectionItemViewCls.isInstance(val)) {
+                return val;
+            }
+        }
+        return null;
+    }
+
+    private Field[] getBindingCandidateFields(Class<?> bindingClass) {
+        Field[] cached = bindingCandidateFieldsCache.get(bindingClass);
+        if (cached != null) {
+            return cached;
+        }
+        Field[] found = findCollectionItemCandidateFields(bindingClass);
+        Field[] value = (found.length > 0) ? found : EMPTY_FIELDS;
+        Field[] prev = bindingCandidateFieldsCache.putIfAbsent(bindingClass, value);
+        return (prev != null) ? prev : value;
+    }
+
+    private Field[] findCollectionItemCandidateFields(Class<?> bindingClass) {
+        List<Field> typedFields = new ArrayList<>();
+        List<Field> genericFields = new ArrayList<>();
         Class<?> current = bindingClass;
         while (current != null && current != viewDataBindingCls && current != Object.class) {
             for (Field f : current.getDeclaredFields()) {
                 if (Modifier.isStatic(f.getModifiers())) {
                     continue;
                 }
-                if (collectionItemViewCls.isAssignableFrom(f.getType())) {
+                Class<?> type = f.getType();
+                if (collectionItemViewCls.isAssignableFrom(type)) {
                     f.setAccessible(true);
-                    return f;
+                    typedFields.add(f);
+                } else if (type == Object.class
+                        || (viewDataBindingCls != null && viewDataBindingCls.isAssignableFrom(type))) {
+                    // R8 erases generated ViewDataBinding item fields to Object or wraps nested ViewDataBindings.
+                    f.setAccessible(true);
+                    genericFields.add(f);
                 }
             }
             current = current.getSuperclass();
         }
-        return null;
+        if (typedFields.isEmpty() && genericFields.isEmpty()) {
+            return EMPTY_FIELDS;
+        }
+        List<Field> combined = new ArrayList<>(typedFields.size() + genericFields.size());
+        combined.addAll(typedFields);
+        combined.addAll(genericFields);
+        return combined.toArray(new Field[0]);
     }
 
     private boolean isSupportedLibraryItem(Object item) {
@@ -1867,8 +1937,11 @@ final class TitleScopeHooks {
         return removed;
     }
 
-    private static Object invokeSafe(Method m, Object target, Object... args) {
-        if (m == null || target == null) {
+    static Object invokeSafe(Method m, Object target, Object... args) {
+        if (m == null) {
+            return null;
+        }
+        if (target == null && !Modifier.isStatic(m.getModifiers())) {
             return null;
         }
         try {
@@ -1876,6 +1949,10 @@ final class TitleScopeHooks {
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static Object invokeStaticSafe(Method m, Object... args) {
+        return invokeSafe(m, null, args);
     }
 
     private static boolean isDigits(String s) {
@@ -1929,6 +2006,7 @@ final class TitleScopeHooks {
         final AtomicBoolean rebindScheduled = new AtomicBoolean(false);
         volatile long firstDeferredScanAtMs = 0L;
         volatile int bridgeRetryCount = 0;
+        volatile int emptyChildrenRetryCount = 0;
         volatile boolean isRebinding = false;
         volatile boolean destroyed = false;
 
