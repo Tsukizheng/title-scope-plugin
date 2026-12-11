@@ -369,7 +369,7 @@ final class TitleScopeHooks {
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.10 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.11 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount

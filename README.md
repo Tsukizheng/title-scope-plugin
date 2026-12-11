@@ -4,7 +4,7 @@
 
 ---
 
-## 核心功能（截至 v1.2.10）
+## 核心功能（截至 v1.2.11）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -84,6 +84,7 @@
 
 ## 版本更新记录
 
+* **v1.2.11**：重构插件设置页面 UI 以完整匹配 AM++ 本体 Miuix（HyperOS）设计风格：支持透明背景无缝继承宿主 `MiuixTheme.colorScheme.surface` 浅/深色主题，采用 16dp 圆角 `Card` 分组卡片、Miuix `SmallTitle` 章节标题、全行水波纹按压反馈、自定义 HyperOS 风格平滑动画开关，以及结构化“运行状态”诊断卡片。
 * **v1.2.10**：修复已入库专辑点击“显示完整专辑”后已入库曲目未自动修正（需点击播放才修正）的问题：防止资料库预写入/同步预应用将已修正标题污染至 AM++ `accountMetadataValues` 而触发原地区查询自拦截，补齐 `librarySurfaceHooks.entityMediaId` / `attributeBindingMediaId` 跨 ID 关联与 `AppleOriginalMetadataCache` 内存缓存命中，增加过期异步发射过滤与已修正槽位安全继承。
 * **v1.2.9**：修复已入库专辑首次进入缺少“显示完整专辑”/音乐视频等在线目录区块的问题（改用 `BaseCollectionViewModel.refreshState()`，避免中断 `loadDataFromRepo()`）；修复二次进入专辑时因资料库与目录曲目 ID 切换（`formerIds`）导致曲名回退为罗马音的问题。
 * **v1.2.8**：新增资料库搜索反查合并（`LibrarySearchIndex` + 搜索 Hook），支持直接用修正后的歌名/艺人/专辑名搜索本地资料库；支持资料库索引持久化与即时更新。

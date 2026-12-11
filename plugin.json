@@ -4,8 +4,8 @@
   "id": "dev.amenhancer.plugin.titlescope",
   "name": "歌曲名修正范围与专辑优化",
   "author": "AM++ Custom",
-  "versionName": "1.2.10",
-  "versionCode": 14,
+  "versionName": "1.2.11",
+  "versionCode": 15,
   "entryClass": "dev.amenhancer.plugin.titlescope.TitleScopePlugin",
   "minAndroidApi": 26,
   "description": "自定义“歌曲名显示修正”原地区模式的语言白名单（默认保留日语罗马音转原日语，并支持将欧美中文译名还原为英文原名 en-US，跳过韩语/其他语言），支持仅修正罗马音/拉丁标题、过滤旧缓存、资料库反查搜索，以及专辑页与资料库-歌曲页的自动修正与在线目录完整保留。已针对 AM++ v1.7.3 (Apple Music 7.1.0-1629 嵌入版) 适配。"
