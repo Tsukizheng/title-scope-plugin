@@ -4,7 +4,7 @@
 
 ---
 
-## 核心功能（截至 v1.2.9）
+## 核心功能（截至 v1.2.10）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -16,7 +16,7 @@
 3. **专辑页（`collection2` Compose 专辑页）自动修正与在线详情保留**
    * 监听 `BaseCollectionViewModel.setData` 与 `apply` 回调，点进专辑页后自动按 `ORIGINAL_FIRST` 触发曲目解析，并在曲目或流派/ISRC 确认语言后联动修正专辑头标题与艺人。
    * **不中断在线目录流**：通过 `BaseCollectionViewModel.refreshState()` 轻量刷新曲目显示状态，不重置 `loadTrigger`，确保已添加到资料库的专辑在首次与多次进入时均完整加载并保留在线目录区块（专辑简介、Apple 数字母带、发行日期、版权信息、“显示完整专辑”与“音乐视频”）。
-   * **跨版本 ID 别名桥接（`formerIds` / 曲目槽位继承）**：当资料库本地曲目（如早期发行 ID）与在线目录曲目（新版目录 ID）合并导致实体 ID 切换时，同步预填并持久化桥接原名别名与 `lookupIds`，避免二次进入专辑页时曲目名称回退为罗马音。
+   * **跨版本 ID 别名桥接（`formerIds` / 曲目槽位继承）**：当资料库本地曲目（如早期发行 ID）与在线目录曲目（新版目录 ID）合并，或点击“显示完整专辑”触发目录曲目重新加载时，同步预填并持久化桥接原名别名与 `lookupIds`，避免已入库曲目停留在罗马音或回退。
 4. **资料库-歌曲（含已下载歌曲）列表页自动修正**
    * 监听 `LibraryDetailsPageFragment` 页面可见及 `SafeRecyclerView` 滚动/布局防抖事件（仅扫描当前屏幕可见子项，不挂载任何高频 getter Hook，保证列表 60fps 流畅滚动）。
    * 自动过滤本地 `persistentId` 干扰并提取目录 ID，以 `VISIBLE + ORIGINAL_FIRST` 触发解析，通过 `ViewDataBinding` 即时重绑刷新行标题。
@@ -84,6 +84,7 @@
 
 ## 版本更新记录
 
+* **v1.2.10**：修复已入库专辑点击“显示完整专辑”后已入库曲目未自动修正（需点击播放才修正）的问题：防止资料库预写入/同步预应用将已修正标题污染至 AM++ `accountMetadataValues` 而触发原地区查询自拦截，补齐 `librarySurfaceHooks.entityMediaId` / `attributeBindingMediaId` 跨 ID 关联与 `AppleOriginalMetadataCache` 内存缓存命中，增加过期异步发射过滤与已修正槽位安全继承。
 * **v1.2.9**：修复已入库专辑首次进入缺少“显示完整专辑”/音乐视频等在线目录区块的问题（改用 `BaseCollectionViewModel.refreshState()`，避免中断 `loadDataFromRepo()`）；修复二次进入专辑时因资料库与目录曲目 ID 切换（`formerIds`）导致曲名回退为罗马音的问题。
 * **v1.2.8**：新增资料库搜索反查合并（`LibrarySearchIndex` + 搜索 Hook），支持直接用修正后的歌名/艺人/专辑名搜索本地资料库；支持资料库索引持久化与即时更新。
 * **v1.2.7**：增强欧美英文原名还原（支持中文译名歌曲与专辑页头部联动，如 `加州旅馆` → `Hotel California`），并补齐专辑语言推断与直接专辑头查询。
