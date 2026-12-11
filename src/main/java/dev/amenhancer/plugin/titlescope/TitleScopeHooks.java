@@ -92,10 +92,13 @@ final class TitleScopeHooks {
 
     // Pre-cached host class methods (7.1.0-1629 collection2)
     private Method vmRefreshDataMethod;
+    private Method vmPublishHeaderMethod;
+    private Method vmGetDataMethod;
     private Method mediaEntityGetIdMethod;
     private Method mediaEntityGetRelationshipsMethod;
     private Method mediaEntityGetAttributesMethod;
     private Method relationshipGetEntitiesMethod;
+    private Method relationshipSetEntitiesMethod;
     private Method attributesGetNameMethod;
     private Method attributesSetNameMethod;
     private Method attributesGetArtistNameMethod;
@@ -231,6 +234,8 @@ final class TitleScopeHooks {
         Class<?> baseVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION2_BASE_VM);
         if (baseVmCls != null) {
             vmRefreshDataMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "refreshData", 0);
+            vmPublishHeaderMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "publishHeader", 0);
+            vmGetDataMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "getData", 0);
         }
 
         Class<?> entityCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ENTITY);
@@ -243,6 +248,7 @@ final class TitleScopeHooks {
         Class<?> relCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_RELATIONSHIP);
         if (relCls != null) {
             relationshipGetEntitiesMethod = AmppReflect.findMethodInHierarchy(relCls, "getEntities", 0);
+            relationshipSetEntitiesMethod = AmppReflect.findMethodInHierarchy(relCls, "setEntities", 1);
         }
 
         Class<?> attrCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ATTRIBUTES);
@@ -839,12 +845,51 @@ final class TitleScopeHooks {
             if (vm == null) {
                 return;
             }
+            Object albumEntity = session.albumEntityRef.get();
+            if (albumEntity == null && vmGetDataMethod != null) {
+                albumEntity = invokeSafe(vmGetDataMethod, vm);
+            }
+            if (albumEntity != null) {
+                bumpTracksArrayReference(albumEntity);
+            }
             try {
                 vmRefreshDataMethod.invoke(vm);
             } catch (Throwable err) {
                 context.log("collection2 refreshData invoke error", err);
             }
+            if (vmPublishHeaderMethod != null) {
+                try {
+                    vmPublishHeaderMethod.invoke(vm);
+                } catch (Throwable err) {
+                    context.log("collection2 publishHeader invoke error", err);
+                }
+            }
         }, delayMs);
+    }
+
+    private void bumpTracksArrayReference(Object albumEntity) {
+        if (mediaEntityGetRelationshipsMethod == null
+                || relationshipGetEntitiesMethod == null
+                || relationshipSetEntitiesMethod == null) {
+            return;
+        }
+        try {
+            Object relMapObj = mediaEntityGetRelationshipsMethod.invoke(albumEntity);
+            if (!(relMapObj instanceof Map<?, ?>)) {
+                return;
+            }
+            Object tracksRel = ((Map<?, ?>) relMapObj).get("tracks");
+            if (tracksRel == null) {
+                return;
+            }
+            Object tracks = relationshipGetEntitiesMethod.invoke(tracksRel);
+            if (tracks instanceof Object[]) {
+                Object[] cloned = ((Object[]) tracks).clone();
+                relationshipSetEntitiesMethod.invoke(tracksRel, (Object) cloned);
+            }
+        } catch (Throwable err) {
+            context.log("bumpTracksArrayReference error", err);
+        }
     }
 
     private boolean applyAliasToEntityAttributes(Object entity, Object alias, boolean isAlbum) {
