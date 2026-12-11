@@ -73,6 +73,8 @@ final class TitleScopeHooks {
             "io.github.proify.lyricon.amprovider.xposed.InAppOriginalResolutionMode";
     private static final String CLS_LIBRARY_ENTITY_KIND =
             "io.github.proify.lyricon.amprovider.xposed.InAppLibraryEntityKind";
+    private static final String CLS_LOCALIZED_ENTITY_TYPE =
+            "io.github.proify.lyricon.amprovider.xposed.AppleInternalCatalogResolver$LocalizedEntityType";
 
     // Apple Music host classes (7.1.0-1629 collection2 + MediaApi models + LibraryDetailsPageFragment)
     private static final String CLS_COLLECTION2_BASE_VM =
@@ -118,6 +120,7 @@ final class TitleScopeHooks {
     private static final long LIBRARY_RESCHEDULE_COOLDOWN_MS = 35_000L;
     private static final int MAX_LIBRARY_SCHEDULE_ATTEMPTS = 2;
     private static final long LIBRARY_VISIBLE_KEEPALIVE_MS = 1_200L;
+    private static final int MAX_WESTERN_ALBUM_TRACK_IDS = 512;
     private static final Field[] EMPTY_FIELDS = new Field[0];
 
     private final PluginContext context;
@@ -136,6 +139,7 @@ final class TitleScopeHooks {
     private Method vmPublishHeaderMethod;
     private Method vmGetDataMethod;
     private Method mediaEntityGetIdMethod;
+    private Method mediaEntityCatalogIdMethod;
     private Method mediaEntityGetRelationshipsMethod;
     private Method mediaEntityGetAttributesMethod;
     private Method relationshipGetEntitiesMethod;
@@ -145,6 +149,9 @@ final class TitleScopeHooks {
     private Method attributesGetArtistNameMethod;
     private Method attributesSetArtistNameMethod;
     private Method attributesSetAlbumNameMethod;
+    private Method attributesGetIsrcMethod;
+    private Method attributesGetGenreNamesMethod;
+    private Method attributesGetGenreNameMethod;
 
     // Pre-cached host class handles (7.1.0-1629 LibraryDetailsPageFragment + ViewDataBinding + Song)
     private Field libFragRecyclerField;
@@ -192,6 +199,8 @@ final class TitleScopeHooks {
             Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<String, WeakReference<Collection2AlbumSession>> collection2SessionByMediaId =
             new ConcurrentHashMap<>();
+    private final Set<String> westernAlbumTrackIds =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Set<String> loggedNoBridgeWarning = ConcurrentHashMap.newKeySet();
 
     // Apple Music 7.1.0 LibraryDetailsPageFragment (资料库 - 歌曲 等) tracking
@@ -283,7 +292,7 @@ final class TitleScopeHooks {
         installLibraryDetailsHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.6 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.7 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
@@ -318,6 +327,7 @@ final class TitleScopeHooks {
         registrations.clear();
         collection2SessionsByVm.clear();
         collection2SessionByMediaId.clear();
+        westernAlbumTrackIds.clear();
         bindingCandidateFieldsCache.clear();
         bridgeHandles = null;
         bridgeCaptured = false;
@@ -363,6 +373,7 @@ final class TitleScopeHooks {
         Class<?> entityCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ENTITY);
         if (entityCls != null) {
             mediaEntityGetIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "getId", 0);
+            mediaEntityCatalogIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "catalogId", 0);
             mediaEntityGetRelationshipsMethod = AmppReflect.findMethodInHierarchy(entityCls, "getRelationships", 0);
             mediaEntityGetAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getAttributes", 0);
         }
@@ -380,6 +391,9 @@ final class TitleScopeHooks {
             attributesGetArtistNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "getArtistName", 0);
             attributesSetArtistNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setArtistName", 1);
             attributesSetAlbumNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "setAlbumName", 1);
+            attributesGetIsrcMethod = AmppReflect.findMethodInHierarchy(attrCls, "getIsrc", 0);
+            attributesGetGenreNamesMethod = AmppReflect.findMethodInHierarchy(attrCls, "getGenreNames", 0);
+            attributesGetGenreNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "getGenreName", 0);
         }
 
         Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
@@ -678,10 +692,11 @@ final class TitleScopeHooks {
                             }
                             String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
                             String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                            String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
                             String localizedTitle = args[1] instanceof String ? (String) args[1] : null;
                             String localizedArtist = args[2] instanceof String ? (String) args[2] : null;
-                            boolean accepted = ScopeConfig.isWesternRestorationAlias(
-                                    aliasTitle, aliasArtist, localizedTitle, localizedArtist
+                            boolean accepted = ScopeConfig.isConfidentEnglishSongAlias(
+                                    aliasTitle, aliasArtist, aliasAlbum, localizedTitle, localizedArtist
                             );
                             call.returnResult(Boolean.valueOf(accepted));
                         } catch (Throwable err) {
@@ -712,6 +727,7 @@ final class TitleScopeHooks {
                             if (args == null || args.length < 2) {
                                 return;
                             }
+                            String mediaId = args[0] instanceof String ? ((String) args[0]).trim() : null;
                             String title = args[1] instanceof String ? (String) args[1] : null;
                             if (title != null && ScopeConfig.containsCjkKanaOrHangul(title)) {
                                 String artist = (args.length >= 3 && args[2] instanceof String)
@@ -720,10 +736,10 @@ final class TitleScopeHooks {
                                 String genre = (args.length >= 4 && args[3] instanceof String)
                                         ? (String) args[3]
                                         : null;
-                                if (cfg.allowEnglish
-                                        && ScopeConfig.containsHan(artist)
-                                        && ScopeConfig.containsForeignNameMiddot(artist)
-                                        && !ScopeConfig.isCjkOrAsianGenre(genre)) {
+                                boolean isAlbumWestern = mediaId != null
+                                        && !mediaId.isEmpty()
+                                        && westernAlbumTrackIds.contains(mediaId);
+                                if (cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern)) {
                                     return;
                                 }
                                 call.returnResult(Boolean.FALSE);
@@ -1015,6 +1031,16 @@ final class TitleScopeHooks {
 
         ScopeConfig cfg = configRef.get();
         String albumMediaId = resolveEntityMediaId(handles, albumEntity);
+        Object albumAttrs = invokeSafe(mediaEntityGetAttributesMethod, albumEntity);
+        Object rawAlbumNameObj = albumAttrs != null ? invokeSafe(attributesGetNameMethod, albumAttrs) : null;
+        String albumName = rawAlbumNameObj instanceof String ? (String) rawAlbumNameObj : null;
+        Object rawAlbumArtistObj = albumAttrs != null ? invokeSafe(attributesGetArtistNameMethod, albumAttrs) : null;
+        String albumArtist = rawAlbumArtistObj instanceof String ? (String) rawAlbumArtistObj : null;
+
+        List<String> genres = new ArrayList<>();
+        List<String> isrcs = new ArrayList<>();
+        collectAttributesGenres(albumAttrs, genres);
+
         Map<String, WeakReference<Object>> trackMap = new LinkedHashMap<>();
         List<String> trackIds = new ArrayList<>(tracks.length);
         List<String> allIds = new ArrayList<>(tracks.length + 1);
@@ -1024,41 +1050,52 @@ final class TitleScopeHooks {
         Object fallbackTrackAlias = null;
 
         if (albumMediaId != null) {
-            Object albumAttrs = invokeSafe(mediaEntityGetAttributesMethod, albumEntity);
             handles.registerLibraryEntity(albumMediaId, albumEntity, handles.kindAlbum, albumAttrs, false, true);
             allIds.add(albumMediaId);
             Object albumAlias = handles.effectiveAlias(albumMediaId);
             if (albumAlias != null && isAliasObjectAllowedFast(cfg, albumAlias)) {
-                albumDirectApplied = true;
-                if (applyAliasToEntityAttributes(albumEntity, albumAlias, true)) {
-                    signatures.put(albumMediaId, aliasSignature(albumAlias));
-                    anyPreCachedApplied = true;
+                if (aliasHasAlbumTitle(albumAlias)) {
+                    albumDirectApplied = true;
                 }
+                applyAliasToEntityAttributes(albumEntity, albumAlias, true);
+                signatures.put(albumMediaId, aliasSignature(albumAlias));
+                anyPreCachedApplied = true;
             }
         }
 
+        int sampledMetaCount = 0;
         for (Object track : tracks) {
             if (track == null) {
                 continue;
+            }
+            Object trackAttrs = invokeSafe(mediaEntityGetAttributesMethod, track);
+            if (trackAttrs != null && sampledMetaCount < 8) {
+                sampledMetaCount++;
+                collectAttributesGenres(trackAttrs, genres);
+                if (attributesGetIsrcMethod != null) {
+                    Object isrcObj = invokeSafe(attributesGetIsrcMethod, trackAttrs);
+                    if (isrcObj instanceof String && !isBlank((String) isrcObj)) {
+                        isrcs.add(((String) isrcObj).trim());
+                    }
+                }
             }
             String trackId = resolveEntityMediaId(handles, track);
             if (trackId == null) {
                 continue;
             }
-            Object trackAttrs = invokeSafe(mediaEntityGetAttributesMethod, track);
             handles.registerLibraryEntity(trackId, track, handles.kindSong, trackAttrs, false, true);
             trackMap.put(trackId, new WeakReference<>(track));
             trackIds.add(trackId);
             allIds.add(trackId);
             Object trackAlias = handles.effectiveAlias(trackId);
             if (trackAlias != null && isAliasObjectAllowedFast(cfg, trackAlias)) {
-                if (fallbackTrackAlias == null) {
+                if (fallbackTrackAlias == null
+                        && !isBlank(AmppReflect.getStringFieldFast(aliasAlbumField, trackAlias))) {
                     fallbackTrackAlias = trackAlias;
                 }
-                if (applyAliasToEntityAttributes(track, trackAlias, false)) {
-                    signatures.put(trackId, aliasSignature(trackAlias));
-                    anyPreCachedApplied = true;
-                }
+                applyAliasToEntityAttributes(track, trackAlias, false);
+                signatures.put(trackId, aliasSignature(trackAlias));
+                anyPreCachedApplied = true;
             }
         }
 
@@ -1075,13 +1112,31 @@ final class TitleScopeHooks {
             removeSessionIds(existing);
         }
 
+        String inferredAlbumLang = cfg.inferOriginalLanguage(genres, isrcs);
+        boolean westernAlbumCandidate = cfg.allowEnglish
+                && !hasCjkOrAsianGenre(null, genres)
+                && !ScopeConfig.containsKana(albumName)
+                && !ScopeConfig.containsHangul(albumName)
+                && !ScopeConfig.containsKana(albumArtist)
+                && !ScopeConfig.containsHangul(albumArtist)
+                && (ScopeConfig.containsHan(albumName)
+                    || ScopeConfig.containsHan(albumArtist)
+                    || "en-US".equals(inferredAlbumLang));
+        if (westernAlbumCandidate && !trackIds.isEmpty()) {
+            if (westernAlbumTrackIds.size() > MAX_WESTERN_ALBUM_TRACK_IDS) {
+                westernAlbumTrackIds.clear();
+            }
+            westernAlbumTrackIds.addAll(trackIds);
+        }
+
         Collection2AlbumSession session = new Collection2AlbumSession(
                 vm,
                 albumEntity,
                 albumMediaId,
                 trackMap,
                 signatures,
-                albumDirectApplied
+                albumDirectApplied,
+                westernAlbumCandidate
         );
         collection2SessionsByVm.put(vm, session);
         WeakReference<Collection2AlbumSession> sessionRef = new WeakReference<>(session);
@@ -1097,7 +1152,19 @@ final class TitleScopeHooks {
             handles.schedule(trackIds, handles.priorityActivePage, handles.modeOriginalFirst);
         }
         if (albumMediaId != null) {
-            handles.schedule(Collections.singletonList(albumMediaId), handles.priorityActivePage, handles.modeOriginalFirst);
+            if (!albumDirectApplied
+                    && inferredAlbumLang != null
+                    && shouldTriggerDirectAlbumFetch(cfg, albumName, albumArtist, inferredAlbumLang)) {
+                session.headerTriggered.set(true);
+                handles.rememberOriginalLanguageForArtist(albumMediaId, inferredAlbumLang);
+                handles.resetOriginalResolutionState(albumMediaId);
+                albumTriggerCount.incrementAndGet();
+                if (!handles.resolveOriginalEntityForInApp(albumMediaId, inferredAlbumLang, false, handles.priorityVisible)) {
+                    handles.ensureOverride(albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
+                }
+            } else {
+                handles.schedule(Collections.singletonList(albumMediaId), handles.priorityActivePage, handles.modeOriginalFirst);
+            }
         }
         if (anyPreCachedApplied) {
             scheduleCollection2Refresh(handles, session, 120L);
@@ -1124,6 +1191,70 @@ final class TitleScopeHooks {
                 collection2SessionByMediaId.remove(trackId, current);
             }
         }
+        if (session.hasWesternTrackMark) {
+            westernAlbumTrackIds.removeAll(session.trackEntitiesById.keySet());
+        }
+    }
+
+    private void collectAttributesGenres(Object attrs, List<String> out) {
+        if (attrs == null || out == null) {
+            return;
+        }
+        if (attributesGetGenreNamesMethod != null) {
+            Object raw = invokeSafe(attributesGetGenreNamesMethod, attrs);
+            if (raw instanceof String[]) {
+                for (String s : (String[]) raw) {
+                    if (!isBlank(s)) {
+                        out.add(s.trim());
+                    }
+                }
+            } else if (raw instanceof Collection<?>) {
+                for (Object item : (Collection<?>) raw) {
+                    if (item instanceof String && !isBlank((String) item)) {
+                        out.add(((String) item).trim());
+                    }
+                }
+            }
+        }
+        if (attributesGetGenreNameMethod != null) {
+            Object raw = invokeSafe(attributesGetGenreNameMethod, attrs);
+            if (raw instanceof String && !isBlank((String) raw)) {
+                out.add(((String) raw).trim());
+            }
+        }
+    }
+
+    static boolean shouldTriggerDirectAlbumFetch(
+            ScopeConfig cfg,
+            String albumName,
+            String albumArtist,
+            String language
+    ) {
+        if (cfg == null || isBlank(language) || !cfg.isLanguageAllowed(language)) {
+            return false;
+        }
+        if (ScopeConfig.isEnglishLanguage(language)) {
+            if (ScopeConfig.containsKana(albumName)
+                    || ScopeConfig.containsHangul(albumName)
+                    || ScopeConfig.containsKana(albumArtist)
+                    || ScopeConfig.containsHangul(albumArtist)) {
+                return false;
+            }
+            return ScopeConfig.containsHan(albumName) || ScopeConfig.containsHan(albumArtist);
+        }
+        if (!cfg.romajiOnly) {
+            return true;
+        }
+        return (!isBlank(albumName) && !ScopeConfig.containsCjkKanaOrHangul(albumName))
+                || (!isBlank(albumArtist) && !ScopeConfig.containsCjkKanaOrHangul(albumArtist));
+    }
+
+    private boolean aliasHasAlbumTitle(Object alias) {
+        if (alias == null) {
+            return false;
+        }
+        return !isBlank(AmppReflect.getStringFieldFast(aliasAlbumField, alias))
+                || !isBlank(AmppReflect.getStringFieldFast(aliasTitleField, alias));
     }
 
     private Object extractTracksArray(Object albumEntity) {
@@ -1173,6 +1304,12 @@ final class TitleScopeHooks {
         if (isDigits(id)) {
             return id.trim();
         }
+        if (mediaEntityCatalogIdMethod != null) {
+            Object catId = invokeSafe(mediaEntityCatalogIdMethod, entity);
+            if (catId instanceof String && isDigits((String) catId)) {
+                return ((String) catId).trim();
+            }
+        }
         Object rawId = invokeSafe(mediaEntityGetIdMethod, entity);
         if (rawId instanceof String && isDigits((String) rawId)) {
             return ((String) rawId).trim();
@@ -1209,7 +1346,7 @@ final class TitleScopeHooks {
         }
 
         boolean isAlbum = mediaId.equals(session.albumMediaId);
-        if (isAlbum) {
+        if (isAlbum && aliasHasAlbumTitle(alias)) {
             session.albumDirectAliasApplied.set(true);
         }
         String sig = aliasSignature(alias);
@@ -1249,12 +1386,15 @@ final class TitleScopeHooks {
             return;
         }
         String language = AmppReflect.getStringFieldFast(aliasLanguageField, trackAlias);
-        if (language != null && !language.trim().isEmpty()) {
+        if (!isBlank(language)) {
             handles.rememberOriginalLanguageForArtist(session.albumMediaId, language);
         }
         handles.resetOriginalResolutionState(session.albumMediaId);
         albumTriggerCount.incrementAndGet();
-        handles.ensureOverride(session.albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
+        if (isBlank(language)
+                || !handles.resolveOriginalEntityForInApp(session.albumMediaId, language, false, handles.priorityVisible)) {
+            handles.ensureOverride(session.albumMediaId, false, handles.priorityVisible, handles.modeOriginalFirst);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2424,6 +2564,7 @@ final class TitleScopeHooks {
         final AtomicBoolean refreshScheduled = new AtomicBoolean(false);
         final AtomicBoolean headerTriggered = new AtomicBoolean(false);
         final AtomicBoolean albumDirectAliasApplied;
+        final boolean hasWesternTrackMark;
 
         Collection2AlbumSession(
                 Object viewModel,
@@ -2431,7 +2572,8 @@ final class TitleScopeHooks {
                 String albumMediaId,
                 Map<String, WeakReference<Object>> trackEntitiesById,
                 Map<String, String> lastAppliedSignatureById,
-                boolean albumDirectAliasApplied
+                boolean albumDirectAliasApplied,
+                boolean hasWesternTrackMark
         ) {
             this.viewModelRef = new WeakReference<>(viewModel);
             this.albumEntityRef = new WeakReference<>(albumEntity);
@@ -2439,6 +2581,7 @@ final class TitleScopeHooks {
             this.trackEntitiesById = trackEntitiesById;
             this.lastAppliedSignatureById = lastAppliedSignatureById;
             this.albumDirectAliasApplied = new AtomicBoolean(albumDirectAliasApplied);
+            this.hasWesternTrackMark = hasWesternTrackMark;
         }
     }
 
@@ -2458,6 +2601,7 @@ final class TitleScopeHooks {
         final Method resEffectiveAliasMethod;
         final Method resShouldRequestOverrideMethod;
         final Method resRememberLangMethod;
+        final Method resResolveOriginalEntityMethod;
         final Method mediaEntityCatalogIdMethod;
         final Method mediaRegisterLibraryEntityMethod;
         final Method libEnrichEntitiesMethod;
@@ -2479,6 +2623,7 @@ final class TitleScopeHooks {
         final Object modeOriginalFirst;
         final Object kindSong;
         final Object kindAlbum;
+        final Object localizedEntityAlbum;
 
         private BridgeHandles(
                 Object resolutionCoordinator,
@@ -2495,6 +2640,7 @@ final class TitleScopeHooks {
                 Method resEffectiveAliasMethod,
                 Method resShouldRequestOverrideMethod,
                 Method resRememberLangMethod,
+                Method resResolveOriginalEntityMethod,
                 Method mediaEntityCatalogIdMethod,
                 Method mediaRegisterLibraryEntityMethod,
                 Method libEnrichEntitiesMethod,
@@ -2513,7 +2659,8 @@ final class TitleScopeHooks {
                 Object priorityVisible,
                 Object modeOriginalFirst,
                 Object kindSong,
-                Object kindAlbum
+                Object kindAlbum,
+                Object localizedEntityAlbum
         ) {
             this.resolutionCoordinator = resolutionCoordinator;
             this.mediaApiMetadataCoordinator = mediaApiMetadataCoordinator;
@@ -2529,6 +2676,7 @@ final class TitleScopeHooks {
             this.resEffectiveAliasMethod = resEffectiveAliasMethod;
             this.resShouldRequestOverrideMethod = resShouldRequestOverrideMethod;
             this.resRememberLangMethod = resRememberLangMethod;
+            this.resResolveOriginalEntityMethod = resResolveOriginalEntityMethod;
             this.mediaEntityCatalogIdMethod = mediaEntityCatalogIdMethod;
             this.mediaRegisterLibraryEntityMethod = mediaRegisterLibraryEntityMethod;
             this.libEnrichEntitiesMethod = libEnrichEntitiesMethod;
@@ -2548,6 +2696,7 @@ final class TitleScopeHooks {
             this.modeOriginalFirst = modeOriginalFirst;
             this.kindSong = kindSong;
             this.kindAlbum = kindAlbum;
+            this.localizedEntityAlbum = localizedEntityAlbum;
         }
 
         static BridgeHandles create(Object bridge, PluginContext context) {
@@ -2607,6 +2756,7 @@ final class TitleScopeHooks {
                 Class<?> prioCls = AmppReflect.loadClassOrNull(amppLoader, CLS_REQUEST_PRIORITY);
                 Class<?> modeCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ORIGINAL_RESOLUTION_MODE);
                 Class<?> kindCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LIBRARY_ENTITY_KIND);
+                Class<?> entityTypeCls = AmppReflect.loadClassOrNull(amppLoader, CLS_LOCALIZED_ENTITY_TYPE);
 
                 return new BridgeHandles(
                         resCoord,
@@ -2623,6 +2773,7 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "effectiveAlias", 1),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "shouldRequestOverride", 1),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "rememberOriginalLanguageForArtist", 2),
+                        AmppReflect.findMethodInHierarchy(resCoord.getClass(), "resolveOriginalEntityForInApp", 5),
                         AmppReflect.findMethodInHierarchy(mediaCoord.getClass(), "entityCatalogId", 2),
                         AmppReflect.findMethodInHierarchy(mediaCoord.getClass(), "registerLibraryEntity", 6),
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "enrichEntitiesForResolution", 1),
@@ -2641,7 +2792,8 @@ final class TitleScopeHooks {
                         AmppReflect.enumConstant(prioCls, "VISIBLE"),
                         AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST"),
                         AmppReflect.enumConstant(kindCls, "SONG"),
-                        AmppReflect.enumConstant(kindCls, "ALBUM")
+                        AmppReflect.enumConstant(kindCls, "ALBUM"),
+                        AmppReflect.enumConstant(entityTypeCls, "ALBUM")
                 );
             } catch (Throwable err) {
                 context.log("Failed to create BridgeHandles", err);
@@ -2755,6 +2907,26 @@ final class TitleScopeHooks {
 
         void rememberOriginalLanguageForArtist(String mediaId, String language) {
             invokeSafe(resRememberLangMethod, resolutionCoordinator, mediaId, language);
+        }
+
+        boolean resolveOriginalEntityForInApp(String mediaId, String language, boolean preBind, Object priority) {
+            if (resResolveOriginalEntityMethod == null
+                    || localizedEntityAlbum == null
+                    || mediaId == null
+                    || language == null
+                    || priority == null) {
+                return false;
+            }
+            invokeSafe(
+                    resResolveOriginalEntityMethod,
+                    resolutionCoordinator,
+                    mediaId,
+                    localizedEntityAlbum,
+                    language,
+                    preBind,
+                    priority
+            );
+            return true;
         }
 
         void ensureOverride(String mediaId, boolean preBind, Object priority, Object mode) {

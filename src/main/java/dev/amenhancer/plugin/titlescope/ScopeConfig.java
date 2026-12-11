@@ -9,6 +9,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
@@ -38,6 +39,8 @@ public final class ScopeConfig {
             "arabic", "russian",
             "日本", "日语", "日語", "韩国", "韓國", "韩语", "韓語",
             "国语", "國語", "华语", "華語", "粤语", "粵語", "中文",
+            "中国", "中國", "台湾", "台灣", "香港", "亚洲", "亞洲",
+            "演歌", "歌谣", "歌謠",
             "动漫", "動漫", "动画", "動畫"
     };
 
@@ -272,6 +275,161 @@ public final class ScopeConfig {
                 && !containsCjkKanaOrHangul(aliasTitle)
                 && containsLatinLetter(aliasTitle);
         return artistRestored || titleRestored;
+    }
+
+    public static boolean isConfidentEnglishSongAlias(
+            String aliasTitle,
+            String aliasArtist,
+            String aliasAlbum,
+            String localizedTitle,
+            String localizedArtist
+    ) {
+        if (containsKana(localizedTitle) || containsHangul(localizedTitle)
+                || containsKana(localizedArtist) || containsHangul(localizedArtist)) {
+            return false;
+        }
+        if (isWesternRestorationAlias(aliasTitle, aliasArtist, localizedTitle, localizedArtist)) {
+            return true;
+        }
+        if (!containsCjkKanaOrHangul(localizedTitle)
+                && !containsCjkKanaOrHangul(localizedArtist)
+                && aliasTitle != null && !aliasTitle.trim().isEmpty()
+                && !containsCjkKanaOrHangul(aliasTitle)
+                && (aliasArtist == null || aliasArtist.trim().isEmpty() || !containsCjkKanaOrHangul(aliasArtist))) {
+            return isCompatibleEnglishText(aliasTitle, localizedTitle)
+                    && isCompatibleEnglishArtist(aliasArtist, localizedArtist);
+        }
+        return false;
+    }
+
+    private static boolean isCompatibleEnglishText(String a, String b) {
+        String na = normalizeEnglishComparable(a);
+        String nb = normalizeEnglishComparable(b);
+        return !na.isEmpty() && !nb.isEmpty() && (na.equals(nb) || na.startsWith(nb) || nb.startsWith(na));
+    }
+
+    private static boolean isCompatibleEnglishArtist(String a, String b) {
+        if (a == null || a.trim().isEmpty() || b == null || b.trim().isEmpty()) {
+            return true;
+        }
+        String na = normalizeEnglishComparable(a);
+        String nb = normalizeEnglishComparable(b);
+        if (na.isEmpty() || nb.isEmpty()) {
+            return true;
+        }
+        return na.equals(nb)
+                || na.startsWith(nb)
+                || nb.startsWith(na)
+                || (Math.min(na.length(), nb.length()) >= 3 && (na.contains(nb) || nb.contains(na)));
+    }
+
+    private static String normalizeEnglishComparable(String value) {
+        if (value == null) {
+            return "";
+        }
+        String lower = value.trim().toLowerCase(Locale.ROOT).replace('$', 's');
+        StringBuilder sb = new StringBuilder(lower.length());
+        int i = 0;
+        while (i < lower.length()) {
+            int cp = lower.codePointAt(i);
+            if (Character.isLetterOrDigit(cp)) {
+                sb.appendCodePoint(cp);
+            }
+            i += Character.charCount(cp);
+        }
+        return sb.toString();
+    }
+
+    public boolean shouldProbeEnglishCandidate(
+            String title,
+            String artist,
+            String genre,
+            boolean isAlbumWesternCandidate
+    ) {
+        if (!allowEnglish) {
+            return false;
+        }
+        if (containsKana(title) || containsHangul(title)
+                || containsKana(artist) || containsHangul(artist)) {
+            return false;
+        }
+        if (isCjkOrAsianGenre(genre)) {
+            return false;
+        }
+        if (isAlbumWesternCandidate) {
+            return true;
+        }
+        if (artist != null && !artist.trim().isEmpty()) {
+            if (containsHan(artist)
+                    && (containsForeignNameMiddot(artist) || artist.contains("乐队") || artist.contains("樂隊"))) {
+                return true;
+            }
+            if (containsLatinLetter(artist) && !containsCjkKanaOrHangul(artist)) {
+                return true;
+            }
+        }
+        return genre != null && !genre.trim().isEmpty();
+    }
+
+    public String inferOriginalLanguage(Collection<String> genres, Collection<String> isrcs) {
+        boolean anyAsianGenre = false;
+        if (genres != null) {
+            for (String g : genres) {
+                if (g == null || g.trim().isEmpty()) {
+                    continue;
+                }
+                String norm = g.trim().toLowerCase(Locale.ROOT);
+                if (containsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku")) {
+                    return allowJapanese ? "ja-JP" : null;
+                }
+                if (containsAnyMarker(norm, "k-pop", "korean", "韩国", "韓國", "韩语", "韓語")) {
+                    return allowKorean ? "ko-KR" : null;
+                }
+                if (containsAnyMarker(norm, "mandopop", "cantopop", "c-pop", "chinese", "国语", "國語", "华语", "華語", "粤语", "粵語", "中文", "香港", "台湾", "台灣", "中国", "中國", "hong kong", "taiwan")) {
+                    return allowChinese ? "zh-Hans-CN" : null;
+                }
+                if (isCjkOrAsianGenre(g)) {
+                    anyAsianGenre = true;
+                }
+            }
+        }
+        if (anyAsianGenre) {
+            return null;
+        }
+        if (isrcs != null) {
+            for (String raw : isrcs) {
+                if (raw == null) {
+                    continue;
+                }
+                String trimmed = raw.trim();
+                if (trimmed.length() < 2) {
+                    continue;
+                }
+                String country = trimmed.substring(0, 2).toUpperCase(Locale.ROOT);
+                if ("JP".equals(country)) {
+                    return allowJapanese ? "ja-JP" : null;
+                }
+                if ("KR".equals(country)) {
+                    return allowKorean ? "ko-KR" : null;
+                }
+                if ("CN".equals(country) || "HK".equals(country) || "MO".equals(country) || "TW".equals(country)) {
+                    return allowChinese ? "zh-Hans-CN" : null;
+                }
+                if (isWesternIsrc(trimmed)) {
+                    return allowEnglish ? "en-US" : null;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean containsAnyMarker(String normalized, String... markers) {
+        for (String marker : markers) {
+            if (normalized.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean containsCjkKanaOrHangul(String text) {
