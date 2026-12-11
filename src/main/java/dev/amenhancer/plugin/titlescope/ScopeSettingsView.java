@@ -108,6 +108,17 @@ final class ScopeSettingsView {
         addSwitchRow(
                 uiContext,
                 langCard,
+                "欧美英文原名 (en-US)",
+                "将中文译名欧美艺人/标题（如布兰妮·斯皮尔斯、艾薇儿）还原为英文原名（不影响中日韩歌曲）",
+                configRef.get().allowEnglish,
+                titleColor,
+                summaryColor,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withAllowEnglish(checked))
+        );
+        addDivider(uiContext, langCard, dividerColor);
+        addSwitchRow(
+                uiContext,
+                langCard,
                 "其他非拉丁语系",
                 "泰语、俄语、阿拉伯语、印地语等其他原地区语言",
                 configRef.get().allowOtherNonLatin,

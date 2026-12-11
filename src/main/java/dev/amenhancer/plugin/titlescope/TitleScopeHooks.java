@@ -282,7 +282,7 @@ final class TitleScopeHooks {
         installLibraryDetailsHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.4 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.5 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
@@ -526,7 +526,7 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Low-frequency Language & Cache Policy Hooks (4 hooks total)
+    // 1. Low-frequency Language & Cache Policy Hooks (5 hooks total)
     // -------------------------------------------------------------------------
 
     private void installScopePolicyHooks(ClassLoader amppLoader) {
@@ -545,6 +545,15 @@ final class TitleScopeHooks {
                                 return;
                             }
                             String lang = (String) args[0];
+                            if (ScopeConfig.isEnglishLanguage(lang)) {
+                                if (configRef.get().allowEnglish) {
+                                    call.returnResult("us");
+                                } else {
+                                    blockedCount.incrementAndGet();
+                                    call.returnResult(null);
+                                }
+                                return;
+                            }
                             if (!configRef.get().isLanguageAllowed(lang)) {
                                 blockedCount.incrementAndGet();
                                 call.returnResult(null);
@@ -606,10 +615,20 @@ final class TitleScopeHooks {
                                 return;
                             }
                             List<?> rawList = (List<?>) res;
+                            ScopeConfig cfg = configRef.get();
                             if (rawList.isEmpty()) {
+                                Object[] args = call.getArguments();
+                                if (cfg.allowEnglish && args != null && args.length >= 3) {
+                                    String genre = args[0] instanceof String ? (String) args[0] : null;
+                                    Object catalogGenresObj = args[1];
+                                    String isrc = args[2] instanceof String ? (String) args[2] : null;
+                                    if (ScopeConfig.isWesternIsrc(isrc)
+                                            && !hasCjkOrAsianGenre(genre, catalogGenresObj)) {
+                                        call.returnResult(Collections.singletonList("en-US"));
+                                    }
+                                }
                                 return;
                             }
-                            ScopeConfig cfg = configRef.get();
                             List<Object> filtered = null;
                             for (int i = 0; i < rawList.size(); i++) {
                                 Object item = rawList.get(i);
@@ -629,6 +648,43 @@ final class TitleScopeHooks {
                             }
                         } catch (Throwable err) {
                             context.log("languageTagsForOriginalMetadata filter error", err);
+                        }
+                    }
+                })) {
+                    langHookCount++;
+                }
+            }
+
+            // Hook 5: isConfidentOriginalSongAlias(Alias, String, String)
+            // Accepts en-US aliases only when replacing Han artist/title with Latin letters.
+            for (Method m : AmppReflect.findMethods(companionCls, "isConfidentOriginalSongAlias", 3)) {
+                if (registerHook(m, new PluginHook() {
+                    @Override
+                    public void before(PluginCall call) {
+                        try {
+                            ScopeConfig cfg = configRef.get();
+                            if (!cfg.allowEnglish) {
+                                return;
+                            }
+                            Object[] args = call.getArguments();
+                            if (args == null || args.length < 3 || args[0] == null) {
+                                return;
+                            }
+                            Object alias = args[0];
+                            String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+                            if (!ScopeConfig.isEnglishLanguage(lang)) {
+                                return;
+                            }
+                            String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                            String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                            String localizedTitle = args[1] instanceof String ? (String) args[1] : null;
+                            String localizedArtist = args[2] instanceof String ? (String) args[2] : null;
+                            boolean accepted = ScopeConfig.isWesternRestorationAlias(
+                                    aliasTitle, aliasArtist, localizedTitle, localizedArtist
+                            );
+                            call.returnResult(Boolean.valueOf(accepted));
+                        } catch (Throwable err) {
+                            context.log("isConfidentOriginalSongAlias filter error", err);
                         }
                     }
                 })) {
@@ -657,6 +713,18 @@ final class TitleScopeHooks {
                             }
                             String title = args[1] instanceof String ? (String) args[1] : null;
                             if (title != null && ScopeConfig.containsCjkKanaOrHangul(title)) {
+                                String artist = (args.length >= 3 && args[2] instanceof String)
+                                        ? (String) args[2]
+                                        : null;
+                                String genre = (args.length >= 4 && args[3] instanceof String)
+                                        ? (String) args[3]
+                                        : null;
+                                if (cfg.allowEnglish
+                                        && ScopeConfig.containsHan(artist)
+                                        && ScopeConfig.containsForeignNameMiddot(artist)
+                                        && !ScopeConfig.isCjkOrAsianGenre(genre)) {
+                                    return;
+                                }
                                 call.returnResult(Boolean.FALSE);
                             }
                         } catch (Throwable err) {
@@ -670,6 +738,20 @@ final class TitleScopeHooks {
         } else {
             context.log("Target not found: " + CLS_ORIGINAL_POLICY, null);
         }
+    }
+
+    private static boolean hasCjkOrAsianGenre(String genre, Object catalogGenresObj) {
+        if (ScopeConfig.isCjkOrAsianGenre(genre)) {
+            return true;
+        }
+        if (catalogGenresObj instanceof Collection<?>) {
+            for (Object item : (Collection<?>) catalogGenresObj) {
+                if (item != null && ScopeConfig.isCjkOrAsianGenre(item.toString())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     // -------------------------------------------------------------------------

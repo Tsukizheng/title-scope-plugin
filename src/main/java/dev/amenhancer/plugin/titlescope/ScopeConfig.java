@@ -8,7 +8,11 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Immutable configuration for song title correction scope and album-page optimization.
@@ -19,16 +23,39 @@ public final class ScopeConfig {
     public final boolean allowJapanese;
     public final boolean allowKorean;
     public final boolean allowChinese;
+    public final boolean allowEnglish;
     public final boolean allowOtherNonLatin;
     public final boolean romajiOnly;
     public final boolean filterCachedAliases;
     public final boolean optimizeAlbumPage;
     public final boolean optimizeLibrarySongs;
 
+    private static final Set<String> WESTERN_ISRC_COUNTRIES;
+    private static final String[] CJK_OR_ASIAN_GENRE_MARKERS = new String[]{
+            "j-pop", "k-pop", "c-pop", "mandopop", "cantopop",
+            "japanese", "korean", "chinese", "hong kong", "taiwan",
+            "anime", "enka", "kayokyoku", "thai", "bollywood", "indian",
+            "arabic", "russian",
+            "日本", "日语", "日語", "韩国", "韓國", "韩语", "韓語",
+            "国语", "國語", "华语", "華語", "粤语", "粵語", "中文",
+            "动漫", "動漫", "动画", "動畫"
+    };
+
+    static {
+        WESTERN_ISRC_COUNTRIES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+                "US", "GB", "UK", "CA", "AU", "NZ", "IE", "QM", "QZ", "GX", "BX",
+                "SE", "NO", "DK", "FI", "IS", "NL", "BE", "DE", "AT", "CH", "FR",
+                "ES", "PT", "IT", "PL", "CZ", "HU", "RO", "HR", "SK", "SI", "EE",
+                "LV", "LT", "LU", "MT", "CY", "MX", "BR", "AR", "CL", "CO", "ZA",
+                "JM", "BB", "TT", "PR"
+        )));
+    }
+
     public ScopeConfig(
             boolean allowJapanese,
             boolean allowKorean,
             boolean allowChinese,
+            boolean allowEnglish,
             boolean allowOtherNonLatin,
             boolean romajiOnly,
             boolean filterCachedAliases,
@@ -38,6 +65,7 @@ public final class ScopeConfig {
         this.allowJapanese = allowJapanese;
         this.allowKorean = allowKorean;
         this.allowChinese = allowChinese;
+        this.allowEnglish = allowEnglish;
         this.allowOtherNonLatin = allowOtherNonLatin;
         this.romajiOnly = romajiOnly;
         this.filterCachedAliases = filterCachedAliases;
@@ -46,39 +74,43 @@ public final class ScopeConfig {
     }
 
     public static ScopeConfig defaults() {
-        return new ScopeConfig(true, false, false, false, true, true, true, true);
+        return new ScopeConfig(true, false, false, true, false, true, true, true, true);
     }
 
     public ScopeConfig withAllowJapanese(boolean value) {
-        return new ScopeConfig(value, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(value, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowKorean(boolean value) {
-        return new ScopeConfig(allowJapanese, value, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, value, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowChinese(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, allowKorean, value, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+    }
+
+    public ScopeConfig withAllowEnglish(boolean value) {
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withAllowOtherNonLatin(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, value, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withRomajiOnly(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withFilterCachedAliases(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage, optimizeLibrarySongs);
     }
 
     public ScopeConfig withOptimizeAlbumPage(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, value, optimizeLibrarySongs);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, value, optimizeLibrarySongs);
     }
 
     public ScopeConfig withOptimizeLibrarySongs(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, value);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, value);
     }
 
     /**
@@ -100,6 +132,9 @@ public final class ScopeConfig {
         }
         if (norm.equals("zh") || norm.startsWith("zh-")) {
             return allowChinese;
+        }
+        if (norm.equals("en") || norm.startsWith("en-")) {
+            return allowEnglish;
         }
         return allowOtherNonLatin;
     }
@@ -139,7 +174,104 @@ public final class ScopeConfig {
         if (containsHan(combined)) {
             return allowJapanese || allowChinese;
         }
+        if (containsLatinLetter(combined) && !containsNonLatinLetter(combined)) {
+            return allowEnglish;
+        }
         return allowOtherNonLatin;
+    }
+
+    public static boolean isEnglishLanguage(String rawLanguage) {
+        if (rawLanguage == null) {
+            return false;
+        }
+        String norm = rawLanguage.trim().toLowerCase(Locale.ROOT);
+        return norm.equals("en") || norm.startsWith("en-");
+    }
+
+    public static boolean containsLatinLetter(String text) {
+        if (text == null) {
+            return false;
+        }
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            if (Character.isLetter(cp) && Character.UnicodeScript.of(cp) == Character.UnicodeScript.LATIN) {
+                return true;
+            }
+            i += Character.charCount(cp);
+        }
+        return false;
+    }
+
+    public static boolean containsNonLatinLetter(String text) {
+        if (text == null) {
+            return false;
+        }
+        int i = 0;
+        while (i < text.length()) {
+            int cp = text.codePointAt(i);
+            if (Character.isLetter(cp) && Character.UnicodeScript.of(cp) != Character.UnicodeScript.LATIN) {
+                return true;
+            }
+            i += Character.charCount(cp);
+        }
+        return false;
+    }
+
+    public static boolean containsForeignNameMiddot(String text) {
+        if (text == null) {
+            return false;
+        }
+        return text.indexOf('\u00b7') >= 0 || text.indexOf('\u2022') >= 0 || text.indexOf('\u30fb') >= 0;
+    }
+
+    public static boolean isWesternIsrc(String isrc) {
+        if (isrc == null) {
+            return false;
+        }
+        String trimmed = isrc.trim();
+        if (trimmed.length() < 2) {
+            return false;
+        }
+        String country = trimmed.substring(0, 2).toUpperCase(Locale.ROOT);
+        return WESTERN_ISRC_COUNTRIES.contains(country);
+    }
+
+    public static boolean isCjkOrAsianGenre(String genre) {
+        if (genre == null) {
+            return false;
+        }
+        String norm = genre.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty()) {
+            return false;
+        }
+        for (String marker : CJK_OR_ASIAN_GENRE_MARKERS) {
+            if (norm.contains(marker)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isWesternRestorationAlias(
+            String aliasTitle,
+            String aliasArtist,
+            String localizedTitle,
+            String localizedArtist
+    ) {
+        if (containsKana(localizedTitle) || containsHangul(localizedTitle)
+                || containsKana(localizedArtist) || containsHangul(localizedArtist)) {
+            return false;
+        }
+        boolean artistRestored = containsHan(localizedArtist)
+                && aliasArtist != null && !aliasArtist.trim().isEmpty()
+                && !containsCjkKanaOrHangul(aliasArtist)
+                && containsLatinLetter(aliasArtist);
+        boolean titleRestored = containsHan(localizedTitle)
+                && aliasTitle != null && !aliasTitle.trim().isEmpty()
+                && !containsCjkKanaOrHangul(aliasTitle)
+                && containsLatinLetter(aliasTitle);
+        return artistRestored || titleRestored;
     }
 
     public static boolean containsCjkKanaOrHangul(String text) {
@@ -211,6 +343,7 @@ public final class ScopeConfig {
             json.put("allowJapanese", allowJapanese);
             json.put("allowKorean", allowKorean);
             json.put("allowChinese", allowChinese);
+            json.put("allowEnglish", allowEnglish);
             json.put("allowOtherNonLatin", allowOtherNonLatin);
             json.put("romajiOnly", romajiOnly);
             json.put("filterCachedAliases", filterCachedAliases);
@@ -230,6 +363,7 @@ public final class ScopeConfig {
                 json.optBoolean("allowJapanese", def.allowJapanese),
                 json.optBoolean("allowKorean", def.allowKorean),
                 json.optBoolean("allowChinese", def.allowChinese),
+                json.optBoolean("allowEnglish", def.allowEnglish),
                 json.optBoolean("allowOtherNonLatin", def.allowOtherNonLatin),
                 json.optBoolean("romajiOnly", def.romajiOnly),
                 json.optBoolean("filterCachedAliases", def.filterCachedAliases),
