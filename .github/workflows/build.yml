@@ -1,0 +1,45 @@
+name: Build AM++ Title Scope Plugin
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build plugin ZIP
+        run: |
+          chmod +x gradlew
+          ./gradlew clean pluginZip --no-daemon
+
+      - name: Verify plugin ZIP structure
+        run: |
+          ZIP_PATH="build/dist/title-scope-plugin.zip"
+          test -f "$ZIP_PATH"
+          unzip -l "$ZIP_PATH"
+          unzip -l "$ZIP_PATH" | grep -q "plugin.json"
+          unzip -l "$ZIP_PATH" | grep -q "code.jar"
+          TMP_DIR=$(mktemp -d)
+          unzip -p "$ZIP_PATH" code.jar > "$TMP_DIR/code.jar"
+          unzip -l "$TMP_DIR/code.jar"
+          unzip -l "$TMP_DIR/code.jar" | grep -q "classes.*\.dex"
+          rm -rf "$TMP_DIR"
+
+      - name: Upload plugin ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: title-scope-plugin
+          path: build/dist/title-scope-plugin.zip
+          if-no-files-found: error
