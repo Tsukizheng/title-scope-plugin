@@ -95,6 +95,12 @@ final class TitleScopeHooks {
             "com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel";
     private static final String CLS_MEDIA_ENTITY =
             "com.apple.android.music.mediaapi.models.MediaEntity";
+    private static final String CLS_MEDIA_META =
+            "com.apple.android.music.mediaapi.models.internals.Meta";
+    private static final String CLS_ALBUM_LIBRARY_ATTRIBUTES =
+            "com.apple.android.music.mediaapi.models.internals.AlbumLibraryAttributes";
+    private static final String CLS_ITEM_LIBRARY_ATTRIBUTES =
+            "com.apple.android.music.mediaapi.models.internals.ItemLibraryAttributes";
     private static final String CLS_MEDIA_RELATIONSHIP =
             "com.apple.android.music.mediaapi.models.internals.Relationship";
     private static final String CLS_MEDIA_ATTRIBUTES =
@@ -138,6 +144,7 @@ final class TitleScopeHooks {
     private static final int MAX_EXTRA_SEARCH_TERMS = 6;
     private static final int MAX_PENDING_EXTRA_SEARCHES = 6;
     private static final long PENDING_EXTRA_SEARCH_TTL_MS = 5_000L;
+    private static final int MAX_SYNC_PREAPPLY_TRACKS = 120;
     private static final Field[] EMPTY_FIELDS = new Field[0];
 
     private final PluginContext context;
@@ -154,14 +161,22 @@ final class TitleScopeHooks {
 
     // Pre-cached host class methods (7.1.0-1629 collection2)
     private Method vmRefreshDataMethod;
+    private Method vmRefreshStateMethod;
     private Method vmPublishHeaderMethod;
     private Method vmGetDataMethod;
     private Method mediaEntityGetIdMethod;
     private Method mediaEntityCatalogIdMethod;
     private Method mediaEntityGetTypeMethod;
     private Method mediaEntityGetPersistentIdMethod;
+    private Method mediaEntityGetMetaMethod;
+    private Method mediaEntityGetLibraryAttributesMethod;
     private Method mediaEntityGetRelationshipsMethod;
     private Method mediaEntityGetAttributesMethod;
+    private Method metaGetFormerIdsMethod;
+    private Method metaGetCatalogIdsMethod;
+    private Method albumLibAttrsGetStoreIdMethod;
+    private Method itemLibAttrsGetAssetAdamIdMethod;
+    private Method itemLibAttrsGetPlaybackIdMethod;
     private Method relationshipGetEntitiesMethod;
     private Method relationshipSetEntitiesMethod;
     private Method attributesGetNameMethod;
@@ -173,6 +188,8 @@ final class TitleScopeHooks {
     private Method attributesGetIsrcMethod;
     private Method attributesGetGenreNamesMethod;
     private Method attributesGetGenreNameMethod;
+    private Method attributesGetDiscNumberMethod;
+    private Method attributesGetTrackNumberMethod;
 
     // Pre-cached host class handles (7.1.0-1629 LibraryDetailsPageFragment + ViewDataBinding + Song)
     private Field libFragRecyclerField;
@@ -350,7 +367,7 @@ final class TitleScopeHooks {
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.8 installed total=" + getInstalledHookCount()
+                "TitleScopeHooks v1.2.9 installed total=" + getInstalledHookCount()
                         + " (lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
@@ -360,6 +377,7 @@ final class TitleScopeHooks {
                         + ", vdbInv=" + (vdbInvalidateAllMethod != null)
                         + ", vdbExec=" + (vdbExecutePendingMethod != null)
                         + ", libRv=" + (libFragRecyclerField != null)
+                        + ", refreshState=" + (vmRefreshStateMethod != null)
                         + ")",
                 null
         );
@@ -384,7 +402,15 @@ final class TitleScopeHooks {
             }
         }
         registrations.clear();
-        collection2SessionsByVm.clear();
+        List<Collection2AlbumSession> activeCollection2Sessions = new ArrayList<>();
+        synchronized (collection2SessionsByVm) {
+            activeCollection2Sessions.addAll(collection2SessionsByVm.values());
+            collection2SessionsByVm.clear();
+        }
+        BridgeHandles activeHandles = bridgeHandles;
+        for (Collection2AlbumSession session : activeCollection2Sessions) {
+            cancelCollection2Session(activeHandles, session);
+        }
         collection2SessionByMediaId.clear();
         westernAlbumTrackIds.clear();
         bindingCandidateFieldsCache.clear();
@@ -427,6 +453,7 @@ final class TitleScopeHooks {
         Class<?> baseVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION2_BASE_VM);
         if (baseVmCls != null) {
             vmRefreshDataMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "refreshData", 0);
+            vmRefreshStateMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "refreshState", 0);
             vmPublishHeaderMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "publishHeader", 0);
             vmGetDataMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "getData", 0);
         }
@@ -437,8 +464,27 @@ final class TitleScopeHooks {
             mediaEntityCatalogIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "catalogId", 0);
             mediaEntityGetTypeMethod = AmppReflect.findMethodInHierarchy(entityCls, "getType", 0);
             mediaEntityGetPersistentIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "getPersistentId", 0);
+            mediaEntityGetMetaMethod = AmppReflect.findMethodInHierarchy(entityCls, "getMeta", 0);
+            mediaEntityGetLibraryAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getLibraryAttributes", 0);
             mediaEntityGetRelationshipsMethod = AmppReflect.findMethodInHierarchy(entityCls, "getRelationships", 0);
             mediaEntityGetAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getAttributes", 0);
+        }
+
+        Class<?> metaCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_META);
+        if (metaCls != null) {
+            metaGetFormerIdsMethod = AmppReflect.findMethodInHierarchy(metaCls, "getFormerIds", 0);
+            metaGetCatalogIdsMethod = AmppReflect.findMethodInHierarchy(metaCls, "getCatalogIds", 0);
+        }
+
+        Class<?> albumLibCls = AmppReflect.loadClassOrNull(hostLoader, CLS_ALBUM_LIBRARY_ATTRIBUTES);
+        if (albumLibCls != null) {
+            albumLibAttrsGetStoreIdMethod = AmppReflect.findMethodInHierarchy(albumLibCls, "getStoreId", 0);
+        }
+
+        Class<?> itemLibCls = AmppReflect.loadClassOrNull(hostLoader, CLS_ITEM_LIBRARY_ATTRIBUTES);
+        if (itemLibCls != null) {
+            itemLibAttrsGetAssetAdamIdMethod = AmppReflect.findMethodInHierarchy(itemLibCls, "getAssetAdamId", 0);
+            itemLibAttrsGetPlaybackIdMethod = AmppReflect.findMethodInHierarchy(itemLibCls, "getPlaybackId", 0);
         }
 
         Class<?> relCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_RELATIONSHIP);
@@ -458,6 +504,8 @@ final class TitleScopeHooks {
             attributesGetIsrcMethod = AmppReflect.findMethodInHierarchy(attrCls, "getIsrc", 0);
             attributesGetGenreNamesMethod = AmppReflect.findMethodInHierarchy(attrCls, "getGenreNames", 0);
             attributesGetGenreNameMethod = AmppReflect.findMethodInHierarchy(attrCls, "getGenreName", 0);
+            attributesGetDiscNumberMethod = AmppReflect.findMethodInHierarchy(attrCls, "getDiscNumber", 0);
+            attributesGetTrackNumberMethod = AmppReflect.findMethodInHierarchy(attrCls, "getTrackNumber", 0);
         }
 
         Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
@@ -977,18 +1025,32 @@ final class TitleScopeHooks {
                                 if (vm == null || entity == null) {
                                     return;
                                 }
+                                Object tracksObj = extractTracksArray(entity);
+                                Object firstTrack = (tracksObj instanceof Object[] && ((Object[]) tracksObj).length > 0)
+                                        ? ((Object[]) tracksObj)[0]
+                                        : null;
                                 Collection2AlbumSession existing = collection2SessionsByVm.get(vm);
-                                if (existing != null && existing.albumEntityRef.get() == entity) {
+                                if (existing != null && isSameCollection2Snapshot(
+                                        existing.albumEntityRef.get(),
+                                        entity,
+                                        existing.tracksArrayRef.get(),
+                                        tracksObj,
+                                        existing.firstTrackRef.get(),
+                                        firstTrack
+                                )) {
                                     return;
                                 }
-                                BridgeHandles handles = bridgeHandles;
+                                final BridgeHandles handles = bridgeHandles;
                                 if (handles == null) {
                                     if (loggedNoBridgeWarning.add("no-bridge")) {
                                         context.log("collection2 setData before bridge ready", null);
                                     }
                                     return;
                                 }
-                                // Post off the synchronous setData frame so navigation stays 60fps
+                                // Lock-free fast-path: apply already-cached original titles synchronously before
+                                // handleAlbumResponse emits the merged catalog Album to LiveData.
+                                preApplyCachedAliasesSync(handles, configRef.get(), entity, tracksObj, existing);
+                                // Post off the heavy async registration/scheduling work so navigation stays 60fps
                                 handles.mainHandler.post(() -> {
                                     try {
                                         onCollection2SetDataAsync(handles, vm, entity);
@@ -1081,12 +1143,70 @@ final class TitleScopeHooks {
         }
     }
 
-    private void onCollection2SetDataAsync(BridgeHandles handles, Object vm, Object albumEntity) {
-        if (mediaEntityGetRelationshipsMethod == null) {
+    private void preApplyCachedAliasesSync(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            Object albumEntity,
+            Object tracksObj,
+            Collection2AlbumSession prevSession
+    ) {
+        if (handles == null || cfg == null || albumEntity == null
+                || !(tracksObj instanceof Object[]) || mediaEntityGetAttributesMethod == null) {
             return;
         }
-        Collection2AlbumSession existing = collection2SessionsByVm.get(vm);
-        if (existing != null && existing.albumEntityRef.get() == albumEntity) {
+        Object[] tracks = (Object[]) tracksObj;
+        if (tracks.length == 0 || tracks.length > MAX_SYNC_PREAPPLY_TRACKS) {
+            return;
+        }
+        try {
+            String albumMediaId = resolveEntityMediaId(handles, albumEntity);
+            if (albumMediaId != null) {
+                Set<String> albumAltIds = collectAlternateEntityMediaIds(handles, albumEntity, albumMediaId);
+                if (prevSession != null && prevSession.albumMediaId != null
+                        && !prevSession.albumMediaId.equals(albumMediaId)) {
+                    albumAltIds.add(prevSession.albumMediaId);
+                }
+                Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, false);
+                if (albumAlias != null) {
+                    if (!handles.hasOriginalMetadata(albumMediaId)) {
+                        handles.rememberOriginalMetadata(albumMediaId, albumAlias, true);
+                    }
+                    applyAliasToEntityAttributes(albumEntity, albumAlias, true);
+                }
+            }
+
+            for (Object track : tracks) {
+                if (track == null) {
+                    continue;
+                }
+                String trackId = resolveEntityMediaId(handles, track);
+                if (trackId == null) {
+                    continue;
+                }
+                Object trackAttrs = invokeSafe(mediaEntityGetAttributesMethod, track);
+                String[] trackSnap = handles.attributeSnapshot(trackAttrs);
+                String rawTitle = trackSnap != null && !isBlank(trackSnap[0])
+                        ? trackSnap[0]
+                        : invokeString(attributesGetNameMethod, trackAttrs);
+                String slotKey = extractTrackSlotKey(trackAttrs);
+                Set<String> altIds = collectAlternateEntityMediaIds(handles, track, trackId);
+                Object songAlias = lookupCachedSongAlias(
+                        handles, cfg, trackId, altIds, prevSession, slotKey, rawTitle, false
+                );
+                if (songAlias != null) {
+                    if (!handles.hasOriginalMetadata(trackId)) {
+                        handles.rememberOriginalMetadata(trackId, songAlias, true);
+                    }
+                    applyAliasToEntityAttributes(track, songAlias, false);
+                }
+            }
+        } catch (Throwable err) {
+            context.log("preApplyCachedAliasesSync error", err);
+        }
+    }
+
+    private void onCollection2SetDataAsync(BridgeHandles handles, Object vm, Object albumEntity) {
+        if (mediaEntityGetRelationshipsMethod == null) {
             return;
         }
         Object tracksObj = extractTracksArray(albumEntity);
@@ -1097,9 +1217,28 @@ final class TitleScopeHooks {
         if (tracks.length == 0) {
             return;
         }
+        Object firstTrack = tracks[0];
+        Collection2AlbumSession existing = collection2SessionsByVm.get(vm);
+        if (existing != null && isSameCollection2Snapshot(
+                existing.albumEntityRef.get(),
+                albumEntity,
+                existing.tracksArrayRef.get(),
+                tracksObj,
+                existing.firstTrackRef.get(),
+                firstTrack
+        )) {
+            return;
+        }
+        if (existing != null) {
+            cancelCollection2Session(handles, existing);
+        }
 
         ScopeConfig cfg = configRef.get();
         String albumMediaId = resolveEntityMediaId(handles, albumEntity);
+        Set<String> albumAltIds = collectAlternateEntityMediaIds(handles, albumEntity, albumMediaId);
+        if (existing != null && existing.albumMediaId != null && !existing.albumMediaId.equals(albumMediaId)) {
+            albumAltIds.add(existing.albumMediaId);
+        }
         Object albumAttrs = invokeSafe(mediaEntityGetAttributesMethod, albumEntity);
         String[] albumSnap = handles.attributeSnapshot(albumAttrs);
         String albumName = albumSnap != null && !isBlank(albumSnap[0])
@@ -1115,6 +1254,10 @@ final class TitleScopeHooks {
 
         Map<String, WeakReference<Object>> trackMap = new LinkedHashMap<>();
         Map<String, String[]> rawTrackMetaById = new ConcurrentHashMap<>();
+        Map<String, String> aliasIdToPrimary = new ConcurrentHashMap<>();
+        Map<String, String> trackSlotByPrimary = new ConcurrentHashMap<>();
+        Map<String, TrackSlotCarry> trackSlots = new ConcurrentHashMap<>();
+        Set<String> registeredLookupIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
         List<String> trackIds = new ArrayList<>(tracks.length);
         List<String> allIds = new ArrayList<>(tracks.length + 1);
         Map<String, String> signatures = new ConcurrentHashMap<>();
@@ -1123,17 +1266,29 @@ final class TitleScopeHooks {
         Object fallbackTrackAlias = null;
 
         if (albumMediaId != null) {
+            if (!albumAltIds.isEmpty()) {
+                handles.mergeLookupIds(albumMediaId, albumAltIds);
+                for (String altId : albumAltIds) {
+                    aliasIdToPrimary.put(altId, albumMediaId);
+                    registeredLookupIds.add(altId);
+                }
+            }
             handles.registerLibraryEntity(albumMediaId, albumEntity, handles.kindAlbum, albumAttrs, false, true);
             allIds.add(albumMediaId);
-            Object albumAlias = handles.effectiveAlias(albumMediaId);
-            if (albumAlias != null && isAliasObjectAllowedFast(cfg, albumAlias)) {
+            Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, true);
+            if (albumAlias != null) {
+                if (aliasHasAlbumTitle(albumAlias) && !handles.hasOriginalMetadata(albumMediaId)) {
+                    handles.rememberOriginalMetadata(albumMediaId, albumAlias, true);
+                }
                 recordAliasInSearchIndex(albumMediaId, albumName, albumArtist, albumName, albumAlias);
                 if (aliasHasAlbumTitle(albumAlias)) {
                     albumDirectApplied = true;
                 }
-                applyAliasToEntityAttributes(albumEntity, albumAlias, true);
+                if (applyAliasToEntityAttributes(albumEntity, albumAlias, true)
+                        || (existing != null && aliasHasAlbumTitle(albumAlias))) {
+                    anyPreCachedApplied = true;
+                }
                 signatures.put(albumMediaId, aliasSignature(albumAlias));
-                anyPreCachedApplied = true;
             }
         }
 
@@ -1177,12 +1332,64 @@ final class TitleScopeHooks {
                 rawTrackMetaById.put(trackId, new String[]{rawTrackTitle, rawTrackArtist, null});
             }
 
+            String slotKey = extractTrackSlotKey(trackAttrs);
+            Set<String> altIds = collectAlternateEntityMediaIds(handles, track, trackId);
+            if (existing != null && slotKey != null) {
+                TrackSlotCarry prevSlot = existing.trackSlots.get(slotKey);
+                if (prevSlot != null && prevSlot.primaryId != null && !prevSlot.primaryId.equals(trackId)) {
+                    String normPrev = LibrarySearchIndex.normalizeSearchText(prevSlot.rawTitle);
+                    String normCur = LibrarySearchIndex.normalizeSearchText(rawTrackTitle);
+                    if ((!normPrev.isEmpty() && normPrev.equals(normCur)) || altIds.contains(prevSlot.primaryId)) {
+                        altIds.add(prevSlot.primaryId);
+                    }
+                }
+            }
+            if (!altIds.isEmpty()) {
+                handles.mergeLookupIds(trackId, altIds);
+            }
+
             handles.registerLibraryEntity(trackId, track, handles.kindSong, trackAttrs, false, true);
-            trackMap.put(trackId, new WeakReference<>(track));
+            WeakReference<Object> trackWeakRef = new WeakReference<>(track);
+            trackMap.put(trackId, trackWeakRef);
+            for (String altId : altIds) {
+                aliasIdToPrimary.putIfAbsent(altId, trackId);
+                trackMap.putIfAbsent(altId, trackWeakRef);
+                registeredLookupIds.add(altId);
+            }
             trackIds.add(trackId);
             allIds.add(trackId);
-            Object trackAlias = handles.effectiveAlias(trackId);
-            if (trackAlias != null && isAliasObjectAllowedFast(cfg, trackAlias)) {
+
+            Object fullSongAlias = lookupCachedSongAlias(
+                    handles, cfg, trackId, altIds, existing, slotKey, rawTrackTitle, true
+            );
+            Object trackAlias = fullSongAlias;
+            if (fullSongAlias != null) {
+                if (!handles.hasOriginalMetadata(trackId)) {
+                    handles.rememberOriginalMetadata(trackId, fullSongAlias, true);
+                }
+            } else {
+                Object eff = handles.effectiveAlias(trackId);
+                if (eff != null && isAliasObjectAllowedFast(cfg, eff)) {
+                    trackAlias = eff;
+                }
+                if (handles.isOriginalResolved(trackId) && !handles.hasOriginalMetadata(trackId)) {
+                    boolean candidateWestern = cfg.allowEnglish
+                            && !hasCjkOrAsianGenre(null, genres)
+                            && !ScopeConfig.containsKana(rawTrackTitle)
+                            && !ScopeConfig.containsHangul(rawTrackTitle)
+                            && !ScopeConfig.containsKana(rawTrackArtist)
+                            && !ScopeConfig.containsHangul(rawTrackArtist)
+                            && (ScopeConfig.containsHan(rawTrackTitle)
+                                || ScopeConfig.containsHan(rawTrackArtist)
+                                || ScopeConfig.containsHan(albumName)
+                                || ScopeConfig.containsHan(albumArtist));
+                    if (cfg.shouldCorrectTitle(rawTrackTitle) || candidateWestern) {
+                        handles.resetOriginalResolutionState(trackId);
+                    }
+                }
+            }
+
+            if (trackAlias != null) {
                 String[] rawTrack = rawTrackMetaById.get(trackId);
                 recordAliasInSearchIndex(
                         trackId,
@@ -1195,9 +1402,20 @@ final class TitleScopeHooks {
                         && !isBlank(AmppReflect.getStringFieldFast(aliasAlbumField, trackAlias))) {
                     fallbackTrackAlias = trackAlias;
                 }
-                applyAliasToEntityAttributes(track, trackAlias, false);
+                boolean mutated = applyAliasToEntityAttributes(track, trackAlias, false);
                 signatures.put(trackId, aliasSignature(trackAlias));
-                anyPreCachedApplied = true;
+                if (mutated || (existing != null && aliasHasSongTitle(trackAlias))) {
+                    anyPreCachedApplied = true;
+                }
+            }
+
+            if (slotKey != null) {
+                trackSlotByPrimary.put(trackId, slotKey);
+                trackSlots.put(slotKey, new TrackSlotCarry(
+                        trackId,
+                        rawTrackTitle,
+                        aliasHasSongTitle(trackAlias) ? trackAlias : null
+                ));
             }
         }
 
@@ -1239,11 +1457,17 @@ final class TitleScopeHooks {
         Collection2AlbumSession session = new Collection2AlbumSession(
                 vm,
                 albumEntity,
+                tracksObj,
+                firstTrack,
                 albumMediaId,
                 albumName,
                 albumArtist,
                 trackMap,
                 rawTrackMetaById,
+                aliasIdToPrimary,
+                trackSlotByPrimary,
+                trackSlots,
+                registeredLookupIds,
                 signatures,
                 albumDirectApplied,
                 westernAlbumCandidate
@@ -1252,6 +1476,9 @@ final class TitleScopeHooks {
         WeakReference<Collection2AlbumSession> sessionRef = new WeakReference<>(session);
         for (String id : allIds) {
             collection2SessionByMediaId.put(id, sessionRef);
+        }
+        for (String lookupId : registeredLookupIds) {
+            collection2SessionByMediaId.putIfAbsent(lookupId, sessionRef);
         }
 
         albumTriggerCount.incrementAndGet();
@@ -1284,7 +1511,24 @@ final class TitleScopeHooks {
     private void onCollection2Cleared(Object vm) {
         Collection2AlbumSession session = collection2SessionsByVm.remove(vm);
         if (session != null) {
+            cancelCollection2Session(bridgeHandles, session);
             removeSessionIds(session);
+        }
+    }
+
+    private void cancelCollection2Session(BridgeHandles handles, Collection2AlbumSession session) {
+        if (session == null) {
+            return;
+        }
+        session.cancelled = true;
+        session.refreshScheduled.set(false);
+        Runnable pending = session.pendingRefreshRunnable;
+        session.pendingRefreshRunnable = null;
+        if (pending != null) {
+            Handler handler = (handles != null && handles.mainHandler != null)
+                    ? handles.mainHandler
+                    : fallbackMainHandler;
+            handler.removeCallbacks(pending);
         }
     }
 
@@ -1299,6 +1543,12 @@ final class TitleScopeHooks {
             WeakReference<Collection2AlbumSession> current = collection2SessionByMediaId.get(trackId);
             if (current != null && current.get() == session) {
                 collection2SessionByMediaId.remove(trackId, current);
+            }
+        }
+        for (String lookupId : session.registeredLookupIds) {
+            WeakReference<Collection2AlbumSession> current = collection2SessionByMediaId.get(lookupId);
+            if (current != null && current.get() == session) {
+                collection2SessionByMediaId.remove(lookupId, current);
             }
         }
         if (session.hasWesternTrackMark) {
@@ -1359,12 +1609,288 @@ final class TitleScopeHooks {
                 || (!isBlank(albumArtist) && !ScopeConfig.containsCjkKanaOrHangul(albumArtist));
     }
 
+    static String buildTrackSlotKey(Integer discNumber, Integer trackNumber) {
+        if (trackNumber == null || trackNumber.intValue() <= 0) {
+            return null;
+        }
+        int disc = (discNumber != null && discNumber.intValue() > 0) ? discNumber.intValue() : 1;
+        return disc + ":" + trackNumber.intValue();
+    }
+
+    static boolean shouldReuseTrackSlotAlias(String prevRawTitle, String curRawTitle, String aliasTitle) {
+        if (isBlank(aliasTitle)) {
+            return false;
+        }
+        String normPrev = LibrarySearchIndex.normalizeSearchText(prevRawTitle);
+        String normCur = LibrarySearchIndex.normalizeSearchText(curRawTitle);
+        return !normPrev.isEmpty() && !normCur.isEmpty() && normPrev.equals(normCur);
+    }
+
+    static boolean isSameCollection2Snapshot(
+            Object prevAlbum,
+            Object curAlbum,
+            Object prevTracks,
+            Object curTracks,
+            Object prevFirstTrack,
+            Object curFirstTrack
+    ) {
+        return prevAlbum != null
+                && prevAlbum == curAlbum
+                && prevTracks == curTracks
+                && prevFirstTrack == curFirstTrack;
+    }
+
+    private boolean aliasHasSongTitle(Object alias) {
+        return alias != null && !isBlank(AmppReflect.getStringFieldFast(aliasTitleField, alias));
+    }
+
     private boolean aliasHasAlbumTitle(Object alias) {
         if (alias == null) {
             return false;
         }
         return !isBlank(AmppReflect.getStringFieldFast(aliasAlbumField, alias))
                 || !isBlank(AmppReflect.getStringFieldFast(aliasTitleField, alias));
+    }
+
+    private String extractTrackSlotKey(Object trackAttrs) {
+        if (trackAttrs == null) {
+            return null;
+        }
+        Object discObj = invokeSafe(attributesGetDiscNumberMethod, trackAttrs);
+        Object trackObj = invokeSafe(attributesGetTrackNumberMethod, trackAttrs);
+        Integer disc = discObj instanceof Integer ? (Integer) discObj : null;
+        Integer track = trackObj instanceof Integer ? (Integer) trackObj : null;
+        return buildTrackSlotKey(disc, track);
+    }
+
+    private Set<String> collectAlternateEntityMediaIds(
+            BridgeHandles handles,
+            Object entity,
+            String primaryId
+    ) {
+        Set<String> out = new LinkedHashSet<>();
+        if (entity == null) {
+            return out;
+        }
+        collectMetaAndLibIds(entity, primaryId, out);
+        if (mediaEntityCatalogIdMethod != null) {
+            Object catId = invokeSafe(mediaEntityCatalogIdMethod, entity);
+            if (catId instanceof String) {
+                addPositiveId(out, (String) catId, primaryId);
+            }
+        }
+        Object rawId = invokeSafe(mediaEntityGetIdMethod, entity);
+        if (rawId instanceof String) {
+            addPositiveId(out, (String) rawId, primaryId);
+        }
+        Object relMapObj = invokeSafe(mediaEntityGetRelationshipsMethod, entity);
+        if (relMapObj instanceof Map<?, ?> && relationshipGetEntitiesMethod != null) {
+            Object catalogRel = ((Map<?, ?>) relMapObj).get("catalog");
+            if (catalogRel != null) {
+                Object catalogEntities = invokeSafe(relationshipGetEntitiesMethod, catalogRel);
+                if (catalogEntities instanceof Object[]) {
+                    for (Object catalogEntity : (Object[]) catalogEntities) {
+                        if (catalogEntity == null) {
+                            continue;
+                        }
+                        if (handles != null) {
+                            addPositiveId(out, resolveDirectEntityMediaId(handles, catalogEntity), primaryId);
+                        }
+                        collectMetaAndLibIds(catalogEntity, primaryId, out);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    private void collectMetaAndLibIds(Object entity, String primaryId, Set<String> out) {
+        if (entity == null) {
+            return;
+        }
+        if (mediaEntityGetMetaMethod != null) {
+            Object meta = invokeSafe(mediaEntityGetMetaMethod, entity);
+            if (meta != null) {
+                if (metaGetFormerIdsMethod != null) {
+                    addPositiveIdArray(out, invokeSafe(metaGetFormerIdsMethod, meta), primaryId);
+                }
+                if (metaGetCatalogIdsMethod != null) {
+                    addPositiveIdArray(out, invokeSafe(metaGetCatalogIdsMethod, meta), primaryId);
+                }
+            }
+        }
+        if (mediaEntityGetLibraryAttributesMethod != null) {
+            Object libAttrs = invokeSafe(mediaEntityGetLibraryAttributesMethod, entity);
+            if (libAttrs != null) {
+                if (albumLibAttrsGetStoreIdMethod != null
+                        && albumLibAttrsGetStoreIdMethod.getDeclaringClass().isInstance(libAttrs)) {
+                    Object storeId = invokeSafe(albumLibAttrsGetStoreIdMethod, libAttrs);
+                    if (storeId instanceof String) {
+                        addPositiveId(out, (String) storeId, primaryId);
+                    }
+                }
+                if (itemLibAttrsGetAssetAdamIdMethod != null
+                        && itemLibAttrsGetAssetAdamIdMethod.getDeclaringClass().isInstance(libAttrs)) {
+                    Object adamObj = invokeSafe(itemLibAttrsGetAssetAdamIdMethod, libAttrs);
+                    if (adamObj instanceof Long && ((Long) adamObj).longValue() > 0L) {
+                        addPositiveId(out, String.valueOf(adamObj), primaryId);
+                    }
+                }
+                if (itemLibAttrsGetPlaybackIdMethod != null
+                        && itemLibAttrsGetPlaybackIdMethod.getDeclaringClass().isInstance(libAttrs)) {
+                    Object pbObj = invokeSafe(itemLibAttrsGetPlaybackIdMethod, libAttrs);
+                    if (pbObj instanceof String) {
+                        addPositiveId(out, (String) pbObj, primaryId);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void addPositiveIdArray(Set<String> out, Object value, String excludeId) {
+        if (value instanceof String[]) {
+            for (String item : (String[]) value) {
+                addPositiveId(out, item, excludeId);
+            }
+        } else if (value instanceof Collection<?>) {
+            for (Object item : (Collection<?>) value) {
+                if (item instanceof String) {
+                    addPositiveId(out, (String) item, excludeId);
+                }
+            }
+        }
+    }
+
+    private static void addPositiveId(Set<String> out, String candidate, String excludeId) {
+        if (!isPositiveDigits(candidate)) {
+            return;
+        }
+        String trimmed = candidate.trim();
+        if (!trimmed.equals(excludeId)) {
+            out.add(trimmed);
+        }
+    }
+
+    private Object lookupCachedSongAlias(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String primaryId,
+            Collection<String> altIds,
+            Collection2AlbumSession prevSession,
+            String slotKey,
+            String rawTrackTitle,
+            boolean allowEffectiveLookup
+    ) {
+        if (handles == null || primaryId == null) {
+            return null;
+        }
+        Object primaryOrig = handles.originalMetadata(primaryId);
+        if (aliasHasSongTitle(primaryOrig) && isAliasObjectAllowedFast(cfg, primaryOrig)) {
+            return primaryOrig;
+        }
+        if (allowEffectiveLookup) {
+            Object primaryEff = handles.effectiveAlias(primaryId);
+            if (aliasHasSongTitle(primaryEff) && isAliasObjectAllowedFast(cfg, primaryEff)) {
+                return primaryEff;
+            }
+        }
+        if (altIds != null) {
+            for (String altId : altIds) {
+                Object altOrig = handles.originalMetadata(altId);
+                if (aliasHasSongTitle(altOrig) && isAliasObjectAllowedFast(cfg, altOrig)) {
+                    return altOrig;
+                }
+                if (allowEffectiveLookup) {
+                    Object altEff = handles.effectiveAlias(altId);
+                    if (aliasHasSongTitle(altEff) && isAliasObjectAllowedFast(cfg, altEff)) {
+                        return altEff;
+                    }
+                }
+            }
+        }
+        if (prevSession != null && slotKey != null) {
+            TrackSlotCarry prevSlot = prevSession.trackSlots.get(slotKey);
+            if (prevSlot != null) {
+                if (prevSlot.primaryId != null && !prevSlot.primaryId.equals(primaryId)) {
+                    Object prevOrig = handles.originalMetadata(prevSlot.primaryId);
+                    Object prevCandidate = (aliasHasSongTitle(prevOrig) && isAliasObjectAllowedFast(cfg, prevOrig))
+                            ? prevOrig
+                            : null;
+                    if (prevCandidate == null && allowEffectiveLookup) {
+                        Object prevEff = handles.effectiveAlias(prevSlot.primaryId);
+                        if (aliasHasSongTitle(prevEff) && isAliasObjectAllowedFast(cfg, prevEff)) {
+                            prevCandidate = prevEff;
+                        }
+                    }
+                    if (prevCandidate != null) {
+                        String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, prevCandidate);
+                        if ((altIds != null && altIds.contains(prevSlot.primaryId))
+                                || shouldReuseTrackSlotAlias(prevSlot.rawTitle, rawTrackTitle, aliasTitle)) {
+                            return prevCandidate;
+                        }
+                    }
+                }
+                Object prevResolved = prevSlot.resolvedAlias;
+                if (aliasHasSongTitle(prevResolved) && isAliasObjectAllowedFast(cfg, prevResolved)) {
+                    String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, prevResolved);
+                    if (shouldReuseTrackSlotAlias(prevSlot.rawTitle, rawTrackTitle, aliasTitle)) {
+                        return prevResolved;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private Object lookupCachedAlbumAlias(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String primaryId,
+            Collection<String> altIds,
+            boolean allowEffectiveLookup
+    ) {
+        if (handles == null || primaryId == null) {
+            return null;
+        }
+        Object fallbackArtistOnly = null;
+        Object primaryOrig = handles.originalMetadata(primaryId);
+        if (primaryOrig != null && isAliasObjectAllowedFast(cfg, primaryOrig)) {
+            if (aliasHasAlbumTitle(primaryOrig)) {
+                return primaryOrig;
+            }
+            fallbackArtistOnly = primaryOrig;
+        }
+        if (allowEffectiveLookup) {
+            Object primaryEff = handles.effectiveAlias(primaryId);
+            if (primaryEff != null && isAliasObjectAllowedFast(cfg, primaryEff)) {
+                if (aliasHasAlbumTitle(primaryEff)) {
+                    return primaryEff;
+                }
+                if (fallbackArtistOnly == null) {
+                    fallbackArtistOnly = primaryEff;
+                }
+            }
+        }
+        if (altIds != null) {
+            for (String altId : altIds) {
+                Object altOrig = handles.originalMetadata(altId);
+                if (altOrig != null && isAliasObjectAllowedFast(cfg, altOrig)) {
+                    if (aliasHasAlbumTitle(altOrig)) {
+                        return altOrig;
+                    }
+                    if (fallbackArtistOnly == null) {
+                        fallbackArtistOnly = altOrig;
+                    }
+                }
+                if (allowEffectiveLookup) {
+                    Object altEff = handles.effectiveAlias(altId);
+                    if (altEff != null && isAliasObjectAllowedFast(cfg, altEff) && aliasHasAlbumTitle(altEff)) {
+                        return altEff;
+                    }
+                }
+            }
+        }
+        return fallbackArtistOnly;
     }
 
     private Object extractTracksArray(Object albumEntity) {
@@ -1451,39 +1977,62 @@ final class TitleScopeHooks {
             return;
         }
         Collection2AlbumSession session = sessionRef.get();
-        if (session == null) {
+        if (session == null || session.cancelled) {
             return;
         }
         Object vm = session.viewModelRef.get();
-        if (vm == null) {
+        if (vm == null || collection2SessionsByVm.get(vm) != session) {
             return;
         }
 
-        boolean isAlbum = mediaId.equals(session.albumMediaId);
+        String canonicalId = session.aliasIdToPrimaryTrackId.get(mediaId);
+        String targetId = canonicalId != null ? canonicalId : mediaId;
+        boolean isAlbum = targetId.equals(session.albumMediaId);
+
+        if (canonicalId != null && !canonicalId.equals(mediaId)) {
+            if ((!isAlbum && aliasHasSongTitle(alias)) || (isAlbum && aliasHasAlbumTitle(alias))) {
+                if (!handles.hasOriginalMetadata(targetId)) {
+                    handles.rememberOriginalMetadata(targetId, alias, true);
+                }
+            }
+        }
+
         if (isAlbum) {
-            recordAliasInSearchIndex(mediaId, session.rawAlbumName, session.rawAlbumArtist, session.rawAlbumName, alias);
+            recordAliasInSearchIndex(targetId, session.rawAlbumName, session.rawAlbumArtist, session.rawAlbumName, alias);
             if (aliasHasAlbumTitle(alias)) {
                 session.albumDirectAliasApplied.set(true);
             }
         } else {
-            String[] rawTrack = session.rawTrackMetaById.get(mediaId);
+            String[] rawTrack = session.rawTrackMetaById.get(targetId);
             if (rawTrack != null) {
-                recordAliasInSearchIndex(mediaId, rawTrack[0], rawTrack[1], rawTrack[2], alias);
+                recordAliasInSearchIndex(targetId, rawTrack[0], rawTrack[1], rawTrack[2], alias);
+            }
+            if (aliasHasSongTitle(alias)) {
+                String slotKey = session.trackSlotByPrimaryId.get(targetId);
+                if (slotKey != null) {
+                    TrackSlotCarry slot = session.trackSlots.get(slotKey);
+                    if (slot != null) {
+                        slot.resolvedAlias = alias;
+                    }
+                }
             }
         }
         String sig = aliasSignature(alias);
-        String prevSig = session.lastAppliedSignatureById.get(mediaId);
+        String prevSig = session.lastAppliedSignatureById.get(targetId);
         if (!sig.equals(prevSig)) {
             Object entity = isAlbum
                     ? session.albumEntityRef.get()
-                    : (session.trackEntitiesById.get(mediaId) != null
-                        ? session.trackEntitiesById.get(mediaId).get()
+                    : (session.trackEntitiesById.get(targetId) != null
+                        ? session.trackEntitiesById.get(targetId).get()
                         : null);
             if (entity != null) {
                 applyAliasToEntityAttributes(entity, alias, isAlbum);
             }
-            handles.applyAliasToEntityRefs(mediaId, alias);
-            session.lastAppliedSignatureById.put(mediaId, sig);
+            handles.applyAliasToEntityRefs(targetId, alias);
+            if (!targetId.equals(mediaId)) {
+                handles.applyAliasToEntityRefs(mediaId, alias);
+            }
+            session.lastAppliedSignatureById.put(targetId, sig);
             albumTriggerCount.incrementAndGet();
             scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
         }
@@ -2313,29 +2862,47 @@ final class TitleScopeHooks {
             final Collection2AlbumSession session,
             long delayMs
     ) {
-        if (vmRefreshDataMethod == null || handles.mainHandler == null) {
+        if ((vmRefreshStateMethod == null && vmRefreshDataMethod == null)
+                || handles.mainHandler == null
+                || session.cancelled) {
             return;
         }
         if (!session.refreshScheduled.compareAndSet(false, true)) {
             return;
         }
-        handles.mainHandler.postDelayed(() -> {
+        final Runnable task = () -> {
             session.refreshScheduled.set(false);
-            Object vm = session.viewModelRef.get();
-            if (vm == null) {
+            session.pendingRefreshRunnable = null;
+            if (session.cancelled) {
                 return;
             }
-            Object albumEntity = session.albumEntityRef.get();
-            if (albumEntity == null && vmGetDataMethod != null) {
-                albumEntity = invokeSafe(vmGetDataMethod, vm);
+            Object vm = session.viewModelRef.get();
+            if (vm == null || collection2SessionsByVm.get(vm) != session) {
+                return;
+            }
+            // Always prefer vm.getData() so if Emission 2 (catalog-merged Album) arrived while debouncing,
+            // we bump the live catalog Album's tracks array rather than an obsolete Emission 1 LibraryAlbum.
+            Object albumEntity = vmGetDataMethod != null ? invokeSafe(vmGetDataMethod, vm) : null;
+            if (albumEntity == null) {
+                albumEntity = session.albumEntityRef.get();
             }
             if (albumEntity != null) {
                 bumpTracksArrayReference(albumEntity);
             }
-            try {
-                vmRefreshDataMethod.invoke(vm);
-            } catch (Throwable err) {
-                context.log("collection2 refreshData invoke error", err);
+            // Prefer refreshState() (posts selectedItemStateLiveData) so Transformations.switchMap
+            // keeps loadDataFromRepo() subscribed and online catalog sections / "Show Complete Album" arrive intact.
+            if (vmRefreshStateMethod != null) {
+                try {
+                    vmRefreshStateMethod.invoke(vm);
+                } catch (Throwable err) {
+                    context.log("collection2 refreshState invoke error", err);
+                }
+            } else if (vmRefreshDataMethod != null) {
+                try {
+                    vmRefreshDataMethod.invoke(vm);
+                } catch (Throwable err) {
+                    context.log("collection2 refreshData invoke error", err);
+                }
             }
             if (vmPublishHeaderMethod != null) {
                 try {
@@ -2344,7 +2911,9 @@ final class TitleScopeHooks {
                     context.log("collection2 publishHeader invoke error", err);
                 }
             }
-        }, delayMs);
+        };
+        session.pendingRefreshRunnable = task;
+        handles.mainHandler.postDelayed(task, delayMs);
     }
 
     private void bumpTracksArrayReference(Object albumEntity) {
@@ -2703,39 +3272,71 @@ final class TitleScopeHooks {
         }
     }
 
+    private static final class TrackSlotCarry {
+        final String primaryId;
+        final String rawTitle;
+        volatile Object resolvedAlias;
+
+        TrackSlotCarry(String primaryId, String rawTitle, Object resolvedAlias) {
+            this.primaryId = primaryId;
+            this.rawTitle = rawTitle;
+            this.resolvedAlias = resolvedAlias;
+        }
+    }
+
     private static final class Collection2AlbumSession {
         final WeakReference<Object> viewModelRef;
         final WeakReference<Object> albumEntityRef;
+        final WeakReference<Object> tracksArrayRef;
+        final WeakReference<Object> firstTrackRef;
         final String albumMediaId;
         final String rawAlbumName;
         final String rawAlbumArtist;
         final Map<String, WeakReference<Object>> trackEntitiesById;
         final Map<String, String[]> rawTrackMetaById;
+        final Map<String, String> aliasIdToPrimaryTrackId;
+        final Map<String, String> trackSlotByPrimaryId;
+        final Map<String, TrackSlotCarry> trackSlots;
+        final Set<String> registeredLookupIds;
         final Map<String, String> lastAppliedSignatureById;
         final AtomicBoolean refreshScheduled = new AtomicBoolean(false);
         final AtomicBoolean headerTriggered = new AtomicBoolean(false);
         final AtomicBoolean albumDirectAliasApplied;
         final boolean hasWesternTrackMark;
+        volatile boolean cancelled = false;
+        volatile Runnable pendingRefreshRunnable = null;
 
         Collection2AlbumSession(
                 Object viewModel,
                 Object albumEntity,
+                Object tracksArray,
+                Object firstTrack,
                 String albumMediaId,
                 String rawAlbumName,
                 String rawAlbumArtist,
                 Map<String, WeakReference<Object>> trackEntitiesById,
                 Map<String, String[]> rawTrackMetaById,
+                Map<String, String> aliasIdToPrimaryTrackId,
+                Map<String, String> trackSlotByPrimaryId,
+                Map<String, TrackSlotCarry> trackSlots,
+                Set<String> registeredLookupIds,
                 Map<String, String> lastAppliedSignatureById,
                 boolean albumDirectAliasApplied,
                 boolean hasWesternTrackMark
         ) {
             this.viewModelRef = new WeakReference<>(viewModel);
             this.albumEntityRef = new WeakReference<>(albumEntity);
+            this.tracksArrayRef = new WeakReference<>(tracksArray);
+            this.firstTrackRef = new WeakReference<>(firstTrack);
             this.albumMediaId = albumMediaId;
             this.rawAlbumName = rawAlbumName;
             this.rawAlbumArtist = rawAlbumArtist;
             this.trackEntitiesById = trackEntitiesById;
             this.rawTrackMetaById = rawTrackMetaById;
+            this.aliasIdToPrimaryTrackId = aliasIdToPrimaryTrackId;
+            this.trackSlotByPrimaryId = trackSlotByPrimaryId;
+            this.trackSlots = trackSlots;
+            this.registeredLookupIds = registeredLookupIds;
             this.lastAppliedSignatureById = lastAppliedSignatureById;
             this.albumDirectAliasApplied = new AtomicBoolean(albumDirectAliasApplied);
             this.hasWesternTrackMark = hasWesternTrackMark;
@@ -3619,6 +4220,10 @@ final class TitleScopeHooks {
         final Method libApplyAliasMethod;
         final Method surfaceMarkVisibleMethod;
         final Method storeHasOriginalMethod;
+        final Method storeOriginalMetadataMethod;
+        final Method storeRememberOriginalMetadataMethod;
+        final Method storeMergeLookupIdsMethod;
+        final Method storeIsOriginalResolvedMethod;
         final Method storeResetOriginalResolutionStateMethod;
         final Method contentItemMediaIdMethod;
         final Method regRegisterPlaybackItemMethod;
@@ -3667,6 +4272,10 @@ final class TitleScopeHooks {
                 Method libApplyAliasMethod,
                 Method surfaceMarkVisibleMethod,
                 Method storeHasOriginalMethod,
+                Method storeOriginalMetadataMethod,
+                Method storeRememberOriginalMetadataMethod,
+                Method storeMergeLookupIdsMethod,
+                Method storeIsOriginalResolvedMethod,
                 Method storeResetOriginalResolutionStateMethod,
                 Method contentItemMediaIdMethod,
                 Method regRegisterPlaybackItemMethod,
@@ -3712,6 +4321,10 @@ final class TitleScopeHooks {
             this.libApplyAliasMethod = libApplyAliasMethod;
             this.surfaceMarkVisibleMethod = surfaceMarkVisibleMethod;
             this.storeHasOriginalMethod = storeHasOriginalMethod;
+            this.storeOriginalMetadataMethod = storeOriginalMetadataMethod;
+            this.storeRememberOriginalMetadataMethod = storeRememberOriginalMetadataMethod;
+            this.storeMergeLookupIdsMethod = storeMergeLookupIdsMethod;
+            this.storeIsOriginalResolvedMethod = storeIsOriginalResolvedMethod;
             this.storeResetOriginalResolutionStateMethod = storeResetOriginalResolutionStateMethod;
             this.contentItemMediaIdMethod = contentItemMediaIdMethod;
             this.regRegisterPlaybackItemMethod = regRegisterPlaybackItemMethod;
@@ -3850,6 +4463,10 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "applyAliasToEntityRefs", 2),
                         AmppReflect.findMethodInHierarchy(surfRt.getClass(), "markVisible", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "hasOriginalMetadata", 1),
+                        AmppReflect.findMethodInHierarchy(store.getClass(), "originalMetadata", 1),
+                        AmppReflect.findMethodInHierarchy(store.getClass(), "rememberOriginalMetadata", 3),
+                        AmppReflect.findMethodInHierarchy(store.getClass(), "mergeLookupIds", 2),
+                        AmppReflect.findMethodInHierarchy(store.getClass(), "isOriginalResolved", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "resetOriginalResolutionState", 1),
                         contentItemMediaIdM,
                         regPlaybackM,
@@ -4008,7 +4625,45 @@ final class TitleScopeHooks {
         }
 
         boolean hasOriginalMetadata(String mediaId) {
+            if (mediaId == null) {
+                return false;
+            }
+            if (storeOriginalMetadataMap != null && storeOriginalMetadataMap.containsKey(mediaId)) {
+                return true;
+            }
             return Boolean.TRUE.equals(invokeSafe(storeHasOriginalMethod, metadataStore, mediaId));
+        }
+
+        Object originalMetadata(String mediaId) {
+            if (mediaId == null) {
+                return null;
+            }
+            if (storeOriginalMetadataMap != null) {
+                Object fast = storeOriginalMetadataMap.get(mediaId);
+                if (fast != null) {
+                    return fast;
+                }
+            }
+            return invokeSafe(storeOriginalMetadataMethod, metadataStore, mediaId);
+        }
+
+        void rememberOriginalMetadata(String mediaId, Object alias, boolean confirmed) {
+            if (storeRememberOriginalMetadataMethod != null && mediaId != null && alias != null) {
+                invokeSafe(storeRememberOriginalMetadataMethod, metadataStore, mediaId, alias, Boolean.valueOf(confirmed));
+            }
+        }
+
+        void mergeLookupIds(String mediaId, Collection<String> lookupIds) {
+            if (storeMergeLookupIdsMethod != null && mediaId != null && lookupIds != null && !lookupIds.isEmpty()) {
+                invokeSafe(storeMergeLookupIdsMethod, metadataStore, mediaId, lookupIds);
+            }
+        }
+
+        boolean isOriginalResolved(String mediaId) {
+            if (storeIsOriginalResolvedMethod == null || mediaId == null) {
+                return false;
+            }
+            return Boolean.TRUE.equals(invokeSafe(storeIsOriginalResolvedMethod, metadataStore, mediaId));
         }
 
         void resetOriginalResolutionState(String mediaId) {

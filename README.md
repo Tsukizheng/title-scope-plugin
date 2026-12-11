@@ -1,18 +1,40 @@
 # 歌曲名修正范围与专辑优化（AM++ 插件）
 
-针对 **AM++ v1.7.3（Apple Music 7.1.0-1629 嵌入版）** 编写的 AM++ SDK v1 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时：
+针对 **AM++ v1.7.3（Apple Music 7.1.0-1629 嵌入版）** 编写的 AM++ SDK v1 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
 
-1. **自定义歌曲修正范围**
-   * **语言白名单**：可单独开关 `日语 (ja-JP)`、`韩语 (ko-KR)`、`中文/华语 (zh-Hans-CN)` 及 `其他非拉丁语系`（默认：**仅开启日语**，关闭韩语/中文/其他）。
-   * **仅修正罗马音 / 拉丁标题**：若当前账号地区下曲目标题已经包含假名、汉字或谚文，则跳过原地区请求，只处理纯拉丁转写标题。
-   * **过滤已缓存的旧结果**：拦截 `selectEffectiveMetadataAlias` 输出，即使此前已在 SQLite 缓存过韩语等非白名单语言别名，也不会显示。
-2. **优化原地区模式下专辑页自动修正（`collection2` Compose 专辑页）**
-   * 在进入 `BaseCollectionViewModel.setData` 时异步收集曲目 ID，直接通过 `ORIGINAL_FIRST` 模式触发解析。
-   * 当任意曲目解析确认原地区语言后，联动触发专辑头标题（`ALBUM`）的原地区解析。
-   * 写入 `MediaEntity` / `Attributes` 后主动刷新 `tracks` 数组引用并调用 `refreshData()` / `publishHeader()`，确保首次进入专辑页即可即时重绘，无需等待播放或二次进入。
-3. **优化资料库-歌曲（含已下载歌曲）列表页自动修正**
-   * 监听 `LibraryDetailsPageFragment` 的页面可见与 `SafeRecyclerView` 滚动/布局稳定事件（防抖触发、仅扫描当前屏幕可见子项，不挂载任何高频 getter Hook，保障 60fps 流畅滚动）。
-   * 自动补全曲目目录 ID 注册、以 `VISIBLE + ORIGINAL_FIRST` 触发当前可见曲目的原地区解析，并通过 7.1.0-1629 适配的 `ViewDataBinding` 重绑通路即时刷新行显示。
+---
+
+## 核心功能（截至 v1.2.9）
+
+1. **自定义原地区语言白名单**
+   * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
+   * **默认开启**：`日语 (ja-JP)` 与 `欧美英文原名 (en-US)`；**默认关闭**：韩语、中文、其他非拉丁语系。
+   * **欧美英文原名还原（`en-US`）**：可将中文区翻译过的欧美艺人、曲目与专辑名（如“布兰妮·斯皮尔斯” → `Britney Spears`、“艾薇儿” → `Avril Lavigne`、“加州旅馆” → `Hotel California`、“彻夜狂欢舞林帖” → `Animal + Cannibal` 等）还原为英文原名，同时严格按 ISRC、流派与字符集保护中日韩歌曲，避免误伤日语/韩语/华语标题。
+2. **触发条件与缓存过滤**
+   * **仅修正罗马音 / 拉丁标题**：当原账号下标题已包含假名、汉字或谚文时跳过原地区查询，仅处理纯拉丁转写标题（对于开启 `en-US` 还原且无中日韩流派的欧美翻译内容仍会自动放行）。
+   * **过滤已缓存的非白名单结果**：启动及配置变更时自动清理内存中的非白名单语言条目，并拦截 `isAcceptableOriginalAlias`，防止 SQLite 中此前缓存的韩语等非白名单别名继续显示。
+3. **专辑页（`collection2` Compose 专辑页）自动修正与在线详情保留**
+   * 监听 `BaseCollectionViewModel.setData` 与 `apply` 回调，点进专辑页后自动按 `ORIGINAL_FIRST` 触发曲目解析，并在曲目或流派/ISRC 确认语言后联动修正专辑头标题与艺人。
+   * **不中断在线目录流**：通过 `BaseCollectionViewModel.refreshState()` 轻量刷新曲目显示状态，不重置 `loadTrigger`，确保已添加到资料库的专辑在首次与多次进入时均完整加载并保留在线目录区块（专辑简介、Apple 数字母带、发行日期、版权信息、“显示完整专辑”与“音乐视频”）。
+   * **跨版本 ID 别名桥接（`formerIds` / 曲目槽位继承）**：当资料库本地曲目（如早期发行 ID）与在线目录曲目（新版目录 ID）合并导致实体 ID 切换时，同步预填并持久化桥接原名别名与 `lookupIds`，避免二次进入专辑页时曲目名称回退为罗马音。
+4. **资料库-歌曲（含已下载歌曲）列表页自动修正**
+   * 监听 `LibraryDetailsPageFragment` 页面可见及 `SafeRecyclerView` 滚动/布局防抖事件（仅扫描当前屏幕可见子项，不挂载任何高频 getter Hook，保证列表 60fps 流畅滚动）。
+   * 自动过滤本地 `persistentId` 干扰并提取目录 ID，以 `VISIBLE + ORIGINAL_FIRST` 触发解析，通过 `ViewDataBinding` 即时重绑刷新行标题。
+5. **搜索修正后的资料库名称（反查合并）**
+   * 持久化维护本地资料库 `raw <-> alias` 映射索引（`LibrarySearchIndex`）。
+   * 在搜索页“资料库”与本地资料库筛选中输入**修正后的**日语原名、英文原名、艺人或专辑名时，自动反查对应的原账号名称并发起额外原生检索（`SVMediaLibraryNative.searchForPattern` / `MediaApiSearchSessionImpl`），合并去重后正常显示修正结果。
+
+---
+
+## 插件设置项
+
+在 Apple Music → 设置 → **AM++ 模块设置** → **插件** → 点击本插件右侧设置图标，可随时调整：
+
+* **原地区修正语言范围**：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`
+* **触发条件与缓存过滤**：`仅修正罗马音 / 拉丁标题`、`过滤已缓存的非白名单结果`
+* **页面自动修正优化**：`优化原地区模式下专辑页自动修正`、`优化资料库歌曲列表自动修正`、`支持搜索修正后的资料库名称`
+
+页面底部会实时显示宿主版本、桥接状态、各类 Hook 挂载数量，以及拦截次数、专辑/资料库触发次数与搜索索引统计。
 
 ---
 
@@ -20,18 +42,9 @@
 
 ### 方式一：GitHub Actions 云端打包（免本地下载 Android SDK）
 
-1. 将 `title-scope-plugin` **文件夹内的全部内容**作为根目录提交并推送到你的 GitHub 仓库（确保包含 `.github/workflows/build.yml`、`gradlew`、`lib/` 等）：
-   ```powershell
-   cd d:\Projects\am++\title-scope-plugin
-   git init
-   git add .
-   git commit -m "init title-scope-plugin"
-   git branch -M main
-   git remote add origin https://github.com/你的用户名/你的仓库名.git
-   git push -u origin main
-   ```
+1. 将 `title-scope-plugin` 根目录推送至 GitHub 仓库（仓库内已包含 `.github/workflows/build.yml`、`gradlew`、`lib/` 等）。
 2. 打开 GitHub 仓库的 **Actions** 标签页，等待 `Build AM++ Title Scope Plugin` 工作流运行完成（也可点击 **Run workflow** 手动触发）。
-3. 在工作流运行结果底部的 **Artifacts** 中下载 `title-scope-plugin`，下载得到的 `title-scope-plugin.zip` 根目录已直接包含 `plugin.json` 与 `code.jar`，**无需解压**，可直接在 AM++ 中导入。
+3. 在工作流运行结果底部的 **Artifacts** 中下载 `title-scope-plugin`，解压外层 GitHub Artifact 压缩包后得到插件 ZIP（内含根目录 `plugin.json` 与 `code.jar`），即可直接在 AM++ 中导入。
 
 ### 方式二：本地打包
 
@@ -51,18 +64,28 @@
 
 1. 在 AM++ 中确保已开启：**歌曲名显示修正** → 模式选择 **歌曲原地区**。
 2. 打开 Apple Music → 设置 → **AM++ 模块设置** → **插件** → **导入 ZIP**，选择 `title-scope-plugin.zip`。
-3. 开启 **下次启动启用**，彻底强行停止并重新打开 Apple Music。
-4. 可随时进入该插件的 **设置** 子页调整语言白名单、罗马音开关与专辑页优化开关。
+3. 启用本插件，彻底强行停止并重新打开 Apple Music 即可生效。
 
 ---
 
 ## 原理与兼容说明
 
-* 本插件利用 AM++ 插件运行时继承宿主/模块类加载器的特性，采用**仅低频边界 Hook / 观察 + 原生视图防抖监听**的零卡顿架构（不 Hook 高频 UI getter，不阻断 AM++ 内部状态机）：
-  * `AppleInternalCatalogResolver$Companion`: `storefrontForOriginalLanguage`、`isAcceptableOriginalAlias`、`languageTagsForOriginalMetadata`（语言白名单与缓存/艺人过滤）
-  * `AppleOriginalMetadataPolicy`: `shouldProbeCjkOriginalMetadata`（仅修正拉丁/罗马音标题过滤）
-  * `AppleLibrarySurfaceHooks` / `AppleInAppMetadataResolutionCoordinator` / `AppleInAppMetadataRegistrationCoordinator`: 一次性自关闭 `observe`，仅用于捕获 `HleMetadataSurfaceBridge`
-  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`: 只读 `observe`，在专辑或资料库可见曲目完成原地区解析后触发轻量防抖刷新
-  * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel`: `setData` / `onCleared`（7.1.0 Compose 专辑页自动修正与首进即时重绘）
-  * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment`: `onResume` / `onDestroyView`（7.1.0 资料库-歌曲等列表页可见行自动修正与 `ViewDataBinding` 即时重绑）
-* 所有回调均做好 `try/catch` 隔离与空安全处理，若后续 AM++ 或 Apple Music 升级导致个别内部类名变动，会记录日志并安全退化，不会导致宿主崩溃。
+* 采用 **低频边界 Hook / 只读观察 + 原生视图防抖扫描** 架构（不 Hook 高频 UI getter，不阻断 AM++ 内部状态机）：
+  * `AppleInternalCatalogResolver$Companion`：`storefrontForOriginalLanguage`、`isAcceptableOriginalAlias`、`languageTagsForOriginalMetadata`、`isConfidentOriginalSongAlias`（语言白名单、缓存过滤与欧美英文置信判定）
+  * `AppleOriginalMetadataPolicy`：`shouldProbeCjkOriginalMetadata`（纯拉丁/罗马音标题与欧美候选过滤）
+  * `AppleLibrarySurfaceHooks` / `AppleInAppMetadataResolutionCoordinator` / `AppleInAppMetadataRegistrationCoordinator`：一次性自关闭 `observe`，仅用于捕获 `HleMetadataSurfaceBridge`
+  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`：只读 `observe`，驱动专辑页与资料库列表的增量重绘并记录搜索索引
+  * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接与在线目录完整保留）
+  * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment`：`onResume` / `onDestroyView`（资料库列表可见行防抖扫描与 `ViewDataBinding` 重绑）
+  * `SVMediaLibrary$SVMediaLibraryNative.searchForPattern` 与 `MediaApiSearchSessionImpl$Companion.transformSearchResultsToMediaApi`（资料库修正名称反查与结果合并）
+* 所有回调均具备 `try/catch` 隔离与空安全降级处理；在部分仅匹配 `7.1.0-1629` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。
+
+---
+
+## 版本更新记录
+
+* **v1.2.9**：修复已入库专辑首次进入缺少“显示完整专辑”/音乐视频等在线目录区块的问题（改用 `BaseCollectionViewModel.refreshState()`，避免中断 `loadDataFromRepo()`）；修复二次进入专辑时因资料库与目录曲目 ID 切换（`formerIds`）导致曲名回退为罗马音的问题。
+* **v1.2.8**：新增资料库搜索反查合并（`LibrarySearchIndex` + 搜索 Hook），支持直接用修正后的歌名/艺人/专辑名搜索本地资料库；支持资料库索引持久化与即时更新。
+* **v1.2.7**：增强欧美英文原名还原（支持中文译名歌曲与专辑页头部联动，如 `加州旅馆` → `Hotel California`），并补齐专辑语言推断与直接专辑头查询。
+* **v1.2.6**：完善欧美英文艺人还原（`en-US` 白名单与置信度过滤）及曲目向专辑头传播逻辑。
+* **v1.2.5**：新增 `资料库-歌曲（含已下载歌曲）` 列表页自动修正、目录 ID 提取与 `ViewDataBinding` 即时重绑。
