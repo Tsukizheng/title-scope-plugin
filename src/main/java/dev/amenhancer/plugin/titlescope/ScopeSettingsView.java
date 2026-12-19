@@ -262,7 +262,7 @@ final class ScopeSettingsView {
                 uiContext,
                 albumCard,
                 "优化原地区模式下专辑页自动修正",
-                "打开专辑页时直接放行曲目解析并即时重绑列表，同时根据已确认曲目联动修正专辑标题",
+                "打开专辑页时直接放行曲目解析并即时重绑列表，联动修正专辑头及底部“更多作品 / 你可能也喜欢”等区块",
                 configRef.get().optimizeAlbumPage,
                 palette,
                 checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeAlbumPage(checked))
@@ -271,11 +271,21 @@ final class ScopeSettingsView {
         addSwitchRow(
                 uiContext,
                 albumCard,
-                "优化资料库歌曲列表自动修正",
-                "进入资料库-歌曲（含已下载歌曲）等列表页时，仅对当前屏幕可见曲目触发原地区解析并即时刷新显示",
+                "优化资料库列表与最近添加自动修正",
+                "进入资料库主页、最近添加、歌曲（含已下载）、专辑、艺人等列表页时，对当前屏幕可见项触发原地区解析并即时刷新显示",
                 configRef.get().optimizeLibrarySongs,
                 palette,
                 checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeLibrarySongs(checked))
+        );
+        addDivider(uiContext, albumCard, palette.divider);
+        addSwitchRow(
+                uiContext,
+                albumCard,
+                "按修正后艺人名重新排序与分组",
+                "在资料库-艺人页中，按修正后的艺人名称重新排序并刷新首字母分组与右侧索引栏（例如 Utada → 宇多田ヒカル 移至 Y 组）",
+                configRef.get().optimizeArtistSorting,
+                palette,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withOptimizeArtistSorting(checked))
         );
         addDivider(uiContext, albumCard, palette.divider);
         addSwitchRow(

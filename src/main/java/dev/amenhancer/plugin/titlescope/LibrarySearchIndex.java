@@ -168,6 +168,7 @@ final class LibrarySearchIndex {
 
     private final File storageFile;
     private final ConcurrentHashMap<String, Entry> entries = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> artistAliasByNormRaw = new ConcurrentHashMap<>();
     private final ScheduledExecutorService executor;
     private final Object ioLock = new Object();
     private final Object scheduleLock = new Object();
@@ -259,8 +260,32 @@ final class LibrarySearchIndex {
             pruneOverflow(256);
         }
         entries.put(id, next);
+        indexArtistAlias(next);
         dirty.set(true);
         scheduleSave();
+    }
+
+    /**
+     * Returns a previously recorded corrected artist display name for {@code rawArtist},
+     * allowing the Library Artists page to sort and bucket corrected artists on frame 1
+     * even before AM++ finishes warming in-memory caches.
+     */
+    String findCorrectedArtistByRawName(String rawArtist) {
+        String norm = normalizeSearchText(rawArtist);
+        if (norm.isEmpty()) {
+            return null;
+        }
+        return artistAliasByNormRaw.get(norm);
+    }
+
+    private void indexArtistAlias(Entry entry) {
+        if (entry == null
+                || entry.normRawArtist.isEmpty()
+                || entry.aliasArtist.isEmpty()
+                || entry.normRawArtist.equals(entry.normAliasArtist)) {
+            return;
+        }
+        artistAliasByNormRaw.put(entry.normRawArtist, entry.aliasArtist);
     }
 
     QueryPlan buildQueryPlan(String userQuery, int maxPatterns, Collection<LiveCandidate> liveCandidates) {
@@ -490,7 +515,9 @@ final class LibrarySearchIndex {
                     }
                     Entry loaded = new Entry(id, cols[1], cols[2], cols[3], cols[4], cols[5], cols[6]);
                     if (loaded.hasAnyDifferentPair() && entries.size() < MAX_ENTRIES) {
-                        entries.putIfAbsent(id, loaded);
+                        if (entries.putIfAbsent(id, loaded) == null) {
+                            indexArtistAlias(loaded);
+                        }
                     }
                 }
             } catch (Throwable ignored) {
