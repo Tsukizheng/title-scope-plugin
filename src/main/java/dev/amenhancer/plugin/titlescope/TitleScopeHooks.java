@@ -1,5 +1,6 @@
 package dev.amenhancer.plugin.titlescope;
 
+import android.database.Observable;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -20,8 +21,11 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -30,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.Vector;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -39,7 +44,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Installs AM++ internal metadata hooks using ONLY low-frequency policy/source boundaries,
- * collection2 album ViewModel observers, and LibraryDetailsPageFragment visible-row scans.
+ * collection2 album ViewModel observers, and Library Details / Recently Added visible-row scans.
  *
  * <p>Design invariants to guarantee zero main-thread lag and zero state-machine loops:
  * <ul>
@@ -93,9 +98,11 @@ final class TitleScopeHooks {
     private static final String CLS_SEARCH_SECTION_RESULT =
             "com.apple.android.music.mediaapi.models.internals.SearchResultsResponse$SearchSectionResultResponse";
 
-    // Apple Music host classes (7.1.0-1635 collection2 + MediaApi models + LibraryDetailsPageFragment)
+    // Apple Music host classes (7.1.0-1635 collection2 + MediaApi models + Library fragments)
     private static final String CLS_COLLECTION2_BASE_VM =
             "com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel";
+    private static final String CLS_ALBUM_VIEW_MODEL =
+            "com.apple.android.music.collection2.viewmodel.AlbumViewModel";
     private static final String CLS_MEDIA_ENTITY =
             "com.apple.android.music.mediaapi.models.MediaEntity";
     private static final String CLS_MEDIA_META =
@@ -110,6 +117,16 @@ final class TitleScopeHooks {
             "com.apple.android.music.mediaapi.models.internals.Attributes";
     private static final String CLS_LIBRARY_DETAILS_PAGE_FRAGMENT =
             "com.apple.android.music.library.fragments.LibraryDetailsPageFragment";
+    private static final String CLS_LIBRARY_RECENTLY_ADDED_FRAGMENT =
+            "com.apple.android.music.library.fragments.LibraryRecentlyAddedFragment";
+    private static final String CLS_LIBRARY_FRAGMENT =
+            "com.apple.android.music.library.fragments.LibraryFragment";
+    private static final String CLS_LIBRARY_DETAILS_VIEW_MODEL =
+            "com.apple.android.music.library.LibraryDetailsViewModel";
+    private static final String CLS_FAST_SCROLLER =
+            "com.apple.android.music.library.FastScroller";
+    private static final String CLS_COMMON_HEADER_ITEM =
+            "com.apple.android.music.model.CommonHeaderCollectionItem";
     private static final String CLS_SAFE_RECYCLER_VIEW =
             "com.apple.android.music.common.recyclerview.SafeRecyclerView";
     private static final String CLS_RECYCLER_VIEW =
@@ -126,10 +143,31 @@ final class TitleScopeHooks {
             "com.apple.android.music.model.Song";
     private static final String CLS_MODEL_ALBUM =
             "com.apple.android.music.model.Album";
+    private static final String CLS_MODEL_ALBUM_COLLECTION_ITEM =
+            "com.apple.android.music.model.AlbumCollectionItem";
     private static final String CLS_MODEL_ARTIST_ITEM =
             "com.apple.android.music.model.ArtistCollectionItem";
     private static final String CLS_MODEL_MUSIC_VIDEO =
             "com.apple.android.music.model.MusicVideo";
+
+    private static final String[] ALBUM_VIEW_KEYS = new String[]{
+            "more-by-artist",
+            "you-might-also-like",
+            "other-versions",
+            "appears-on",
+            "related-videos",
+            "video-extras",
+            "audio-extras"
+    };
+    private static final Set<String> ALBUM_VIEW_KEY_SET = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(ALBUM_VIEW_KEYS)));
+    private static final Set<String> SAME_ARTIST_VIEW_KEYS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("more-by-artist", "other-versions")));
+    private static final int ARTIST_PAGE_CONTENT_TYPE = 6;
+    private static final int MAX_ARTIST_SORT_ITEMS = 10_000;
+    private static final int MAX_ALBUM_VIEW_ENTITIES = 60;
+    private static final long ARTIST_RESORT_DEBOUNCE_MS = 500L;
+    private static final long ARTIST_RESORT_IDLE_DELAY_MS = 150L;
 
     private static final long REFRESH_DEBOUNCE_MS = 200L;
     private static final int MAX_BRIDGE_CAPTURE_ATTEMPTS = 8;
@@ -167,6 +205,8 @@ final class TitleScopeHooks {
     private Method vmRefreshStateMethod;
     private Method vmPublishHeaderMethod;
     private Method vmGetDataMethod;
+    private Method albumVmGetSortedViewsMethod;
+    private Method albumVmBuildSortedViewsMethod;
     private Method mediaEntityGetIdMethod;
     private Method mediaEntityCatalogIdMethod;
     private Method mediaEntityGetTypeMethod;
@@ -174,6 +214,7 @@ final class TitleScopeHooks {
     private Method mediaEntityGetMetaMethod;
     private Method mediaEntityGetLibraryAttributesMethod;
     private Method mediaEntityGetRelationshipsMethod;
+    private Method mediaEntityGetViewsMethod;
     private Method mediaEntityGetAttributesMethod;
     private Method metaGetFormerIdsMethod;
     private Method metaGetCatalogIdsMethod;
@@ -182,6 +223,8 @@ final class TitleScopeHooks {
     private Method itemLibAttrsGetPlaybackIdMethod;
     private Method relationshipGetEntitiesMethod;
     private Method relationshipSetEntitiesMethod;
+    private Method relationshipGetTitleMethod;
+    private Method relationshipSetTitleMethod;
     private Method attributesGetNameMethod;
     private Method attributesSetNameMethod;
     private Method attributesGetArtistNameMethod;
@@ -194,18 +237,42 @@ final class TitleScopeHooks {
     private Method attributesGetDiscNumberMethod;
     private Method attributesGetTrackNumberMethod;
 
-    // Pre-cached host class handles (7.1.0-1635 LibraryDetailsPageFragment + ViewDataBinding + Song)
+    // Dynamic Compose sortedViews (ReadonlyStateFlow -> MutableStateFlow + section item) cache
+    private volatile Field sortedViewsInnerFlowField;
+    private volatile Method mutableFlowGetValueMethod;
+    private volatile Method mutableFlowSetValueMethod;
+    private volatile Constructor<?> viewSectionCtor;
+    private volatile Field viewSectionKeyField;
+    private volatile Field viewSectionTitleField;
+    private volatile Field viewSectionEntitiesField;
+    private volatile Field viewSectionHasNextField;
+
+    // Pre-cached host class handles (7.1.0-1635 Library fragments + ViewDataBinding + Models)
+    private Class<?> recyclerViewCls;
+    private Class<?> libDetailsFragCls;
     private Field libFragRecyclerField;
+    private Field libFragFastScrollerField;
     private Method libFragRefreshAdapterMethod;
+    private Method recyclerGetAdapterMethod;
+    private Method adapterNotifyDataSetChangedMethod;
+    private Field adapterObservableField;
+    private Method observableNotifyChangedMethod;
+    private Method fastScrollerSetSectionsDataMethod;
+    private Method libDetailsVmIsShowAlbumsListMethod;
+    private final ConcurrentHashMap<Class<?>, Object> recyclerAccessorByFragClass = new ConcurrentHashMap<>();
     private Class<?> viewDataBindingCls;
     private Method vdbGetBindingMethod;
     private Method vdbInvalidateAllMethod;
     private Method vdbExecutePendingMethod;
     private Class<?> collectionItemViewCls;
+    private Class<?> commonHeaderItemCls;
     private Class<?> modelSongCls;
     private Class<?> modelAlbumCls;
     private Class<?> modelArtistItemCls;
     private Class<?> modelMusicVideoCls;
+    private Method albumItemGetCloudIdMethod;
+    private Method albumItemGetGenreNameMethod;
+    private Method artistItemGetCloudIdMethod;
     private Method itemGetTitleMethod;
     private Method itemGetArtistNameMethod;
     private Method itemGetCollectionNameMethod;
@@ -221,6 +288,40 @@ final class TitleScopeHooks {
     private Method itemNotifyChangeMethod;
     private Field songSubTitleField;
     private final ConcurrentHashMap<Class<?>, Field[]> bindingCandidateFieldsCache = new ConcurrentHashMap<>();
+
+    // Dynamic Artists page sorting structural metadata (zero hardcoded obfuscated names)
+    private volatile Class<?> dbiBaseCls;
+    private volatile Class<?> r9bBaseCls;
+    private volatile Method dbiGetItemCountMethod;
+    private volatile Method dbiGetItemAtIndexMethod;
+    private volatile Method dbiGetSectionsMethod;
+    private volatile Method r9bBuildSectionHeadersMethod;
+    private volatile Method r9bGetItemCountMethod;
+    private volatile Method r9bIsEnabledMethod;
+    private volatile Method adapterGetDataSourceMethod;
+    private volatile Field adapterDataSourceField;
+    private volatile Field fastScrollerDataSourceField;
+    private volatile Class<?> sectionModelCls;
+    private volatile Constructor<?> sectionModelCtor;
+    private volatile Field sectionTitleField;
+    private volatile Field sectionLocationField;
+    private volatile Field sectionCountField;
+    private volatile Field r9bDbiField;
+    private volatile Field r9bHeaderMapField;
+    private volatile Field r9bHeaderPositionsField;
+    private volatile Field r9bSectionCountField;
+    private volatile Field[] r9bLruCacheFields;
+    private volatile Method[] r9bLruClearMethods;
+    private final Set<Class<?>> hookedArtistDbiClasses = ConcurrentHashMap.newKeySet();
+    private final Map<Object, ArtistSortState> artistSortStatesByDbi =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<Object, ArtistSortState> artistSortStatesByDataSource =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final ThreadLocal<Boolean> bypassArtistSort = new ThreadLocal<>();
+    private static final AtomicBoolean ALLOCATOR_INIT = new AtomicBoolean(false);
+    private static volatile Object unsafeInstance;
+    private static volatile Method unsafeAllocateInstanceMethod;
+    private static volatile Method oisNewInstanceMethod;
 
     // Pre-cached AM++ host-container fields for one-time bridge capture
     private Field appCoordResolutionCoordField;
@@ -247,7 +348,7 @@ final class TitleScopeHooks {
             Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Set<String> loggedNoBridgeWarning = ConcurrentHashMap.newKeySet();
 
-    // Apple Music 7.1.0 LibraryDetailsPageFragment (资料库 - 歌曲 等) tracking
+    // Apple Music 7.1.0 LibraryDetailsPageFragment / RecentlyAdded / LibraryFragment tracking
     private final Map<Object, LibraryDetailsSession> librarySessionsByFragment =
             Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<ViewGroup, LibraryDetailsSession> librarySessionsByRecyclerView =
@@ -343,22 +444,40 @@ final class TitleScopeHooks {
     }
 
     void onConfigChanged() {
+        ScopeConfig cfg = configRef.get();
         BridgeHandles handles = bridgeHandles;
         if (handles != null) {
-            purgeLockFreeStoreMaps(handles, configRef.get());
+            purgeLockFreeStoreMaps(handles, cfg);
         }
+        List<LibraryDetailsSession> activeLibSessions = new ArrayList<>();
         synchronized (librarySessionsByFragment) {
             for (LibraryDetailsSession session : librarySessionsByFragment.values()) {
                 if (session != null && !session.destroyed) {
                     session.lastScheduledAtMs.clear();
                     session.scheduleAttempts.clear();
+                    session.directAlbumResolveIds.clear();
                     session.lastVisibleKeepAliveAtMs = 0L;
                     session.lastAppliedSignatureByBinding.clear();
                     session.lastAppliedSignatureByMediaId.clear();
                     session.lastAppliedSignatureByItem.clear();
                     session.pendingRebindMediaIds.clear();
+                    activeLibSessions.add(session);
                 }
             }
+        }
+        List<ArtistSortState> states = new ArrayList<>();
+        synchronized (artistSortStatesByDbi) {
+            states.addAll(artistSortStatesByDbi.values());
+        }
+        if (!states.isEmpty()) {
+            Handler h = getMainHandler();
+            h.post(() -> {
+                for (ArtistSortState state : states) {
+                    if (state != null && state.active) {
+                        applyArtistSortConfigChange(state, activeLibSessions, cfg.optimizeArtistSorting);
+                    }
+                }
+            });
         }
     }
 
@@ -372,10 +491,11 @@ final class TitleScopeHooks {
         installSelfClosingBridgeCapture(amppLoader);
         installCollection2AlbumHooks(amppLoader, hostLoader);
         installLibraryDetailsHooks(hostLoader);
+        installLibraryArtistSortHooks(hostLoader);
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.3.0 (SDK v" + PluginContext.API_VERSION
+                "TitleScopeHooks v1.4.0 (SDK v" + PluginContext.API_VERSION
                         + ") installed total=" + getInstalledHookCount()
                         + " (core=" + corePolicyHookCount
                         + ", lang=" + langHookCount
@@ -387,6 +507,9 @@ final class TitleScopeHooks {
                         + ", vdbInv=" + (vdbInvalidateAllMethod != null)
                         + ", vdbExec=" + (vdbExecutePendingMethod != null)
                         + ", libRv=" + (libFragRecyclerField != null)
+                        + ", views=" + (mediaEntityGetViewsMethod != null)
+                        + ", sortedViews=" + (albumVmGetSortedViewsMethod != null)
+                        + ", artistSort=" + (dbiGetSectionsMethod != null && r9bBuildSectionHeadersMethod != null)
                         + ", refreshState=" + (vmRefreshStateMethod != null)
                         + ")",
                 null
@@ -405,6 +528,10 @@ final class TitleScopeHooks {
         }
         librarySessionsByRecyclerView.clear();
         librarySessionByMediaId.clear();
+        artistSortStatesByDbi.clear();
+        artistSortStatesByDataSource.clear();
+        hookedArtistDbiClasses.clear();
+        recyclerAccessorByFragClass.clear();
         for (int i = registrations.size() - 1; i >= 0; i--) {
             try {
                 registrations.get(i).close();
@@ -468,6 +595,12 @@ final class TitleScopeHooks {
             vmGetDataMethod = AmppReflect.findMethodInHierarchy(baseVmCls, "getData", 0);
         }
 
+        Class<?> albumVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_ALBUM_VIEW_MODEL);
+        if (albumVmCls != null) {
+            albumVmGetSortedViewsMethod = AmppReflect.findMethodInHierarchy(albumVmCls, "getSortedViews", 0);
+            albumVmBuildSortedViewsMethod = AmppReflect.findMethodInHierarchy(albumVmCls, "buildSortedViews", 1);
+        }
+
         Class<?> entityCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ENTITY);
         if (entityCls != null) {
             mediaEntityGetIdMethod = AmppReflect.findMethodInHierarchy(entityCls, "getId", 0);
@@ -477,6 +610,7 @@ final class TitleScopeHooks {
             mediaEntityGetMetaMethod = AmppReflect.findMethodInHierarchy(entityCls, "getMeta", 0);
             mediaEntityGetLibraryAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getLibraryAttributes", 0);
             mediaEntityGetRelationshipsMethod = AmppReflect.findMethodInHierarchy(entityCls, "getRelationships", 0);
+            mediaEntityGetViewsMethod = AmppReflect.findMethodInHierarchy(entityCls, "getViews", 0);
             mediaEntityGetAttributesMethod = AmppReflect.findMethodInHierarchy(entityCls, "getAttributes", 0);
         }
 
@@ -501,6 +635,8 @@ final class TitleScopeHooks {
         if (relCls != null) {
             relationshipGetEntitiesMethod = AmppReflect.findMethodInHierarchy(relCls, "getEntities", 0);
             relationshipSetEntitiesMethod = AmppReflect.findMethodInHierarchy(relCls, "setEntities", 1);
+            relationshipGetTitleMethod = AmppReflect.findMethodInHierarchy(relCls, "getTitle", 0);
+            relationshipSetTitleMethod = AmppReflect.findMethodInHierarchy(relCls, "setTitle", 1);
         }
 
         Class<?> attrCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MEDIA_ATTRIBUTES);
@@ -518,11 +654,32 @@ final class TitleScopeHooks {
             attributesGetTrackNumberMethod = AmppReflect.findMethodInHierarchy(attrCls, "getTrackNumber", 0);
         }
 
-        Class<?> recyclerViewCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
-        Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
-        if (libFragCls != null) {
-            libFragRecyclerField = findRecyclerFieldOnFragment(libFragCls, recyclerViewCls);
-            libFragRefreshAdapterMethod = AmppReflect.findMethodInHierarchy(libFragCls, "refreshAdapter", 1);
+        recyclerViewCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
+        if (recyclerViewCls != null) {
+            recyclerGetAdapterMethod = AmppReflect.findMethodInHierarchy(recyclerViewCls, "getAdapter", 0);
+            if (recyclerGetAdapterMethod != null) {
+                Class<?> adapterBaseCls = recyclerGetAdapterMethod.getReturnType();
+                initAdapterNotifyHandles(adapterBaseCls);
+            }
+        }
+
+        libDetailsFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
+        Class<?> fastScrollerCls = AmppReflect.loadClassOrNull(hostLoader, CLS_FAST_SCROLLER);
+        if (fastScrollerCls != null) {
+            fastScrollerSetSectionsDataMethod = AmppReflect.findMethodInHierarchy(fastScrollerCls, "setSectionsData", 1);
+        }
+        if (libDetailsFragCls != null) {
+            libFragRecyclerField = findRecyclerFieldOnFragment(libDetailsFragCls, recyclerViewCls);
+            libFragRefreshAdapterMethod = AmppReflect.findMethodInHierarchy(libDetailsFragCls, "refreshAdapter", 1);
+            if (fastScrollerCls != null) {
+                libFragFastScrollerField = findFieldOfType(libDetailsFragCls, fastScrollerCls);
+            }
+        }
+
+        Class<?> libDetailsVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_VIEW_MODEL);
+        if (libDetailsVmCls != null) {
+            libDetailsVmIsShowAlbumsListMethod = AmppReflect.findMethodInHierarchy(
+                    libDetailsVmCls, "isShowAlbumsListForContentType", 0);
         }
 
         viewDataBindingCls = AmppReflect.loadClassOrNull(hostLoader, CLS_VIEW_DATA_BINDING);
@@ -533,13 +690,22 @@ final class TitleScopeHooks {
         }
 
         collectionItemViewCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COLLECTION_ITEM_VIEW);
+        commonHeaderItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_COMMON_HEADER_ITEM);
         Class<?> baseContentItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_CONTENT_ITEM);
         Class<?> basePlaybackItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_PLAYBACK_ITEM);
         modelSongCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_SONG);
         modelAlbumCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ALBUM);
+        Class<?> albumCollectionItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ALBUM_COLLECTION_ITEM);
         modelArtistItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ARTIST_ITEM);
         modelMusicVideoCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_MUSIC_VIDEO);
 
+        if (albumCollectionItemCls != null) {
+            albumItemGetCloudIdMethod = AmppReflect.findMethodInHierarchy(albumCollectionItemCls, "getCloudId", 0);
+            albumItemGetGenreNameMethod = AmppReflect.findMethodInHierarchy(albumCollectionItemCls, "getGenreName", 0);
+        }
+        if (modelArtistItemCls != null) {
+            artistItemGetCloudIdMethod = AmppReflect.findMethodInHierarchy(modelArtistItemCls, "getCloudId", 0);
+        }
         if (basePlaybackItemCls != null) {
             itemGetSubscriptionStoreIdMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "getSubscriptionStoreId", 0);
             itemSetCollectionNameMethod = AmppReflect.findMethodInHierarchy(basePlaybackItemCls, "setCollectionName", 1);
@@ -565,6 +731,76 @@ final class TitleScopeHooks {
         if (modelSongCls != null) {
             songSubTitleField = AmppReflect.findFieldInHierarchy(modelSongCls, "subTitle");
         }
+    }
+
+    private void initAdapterNotifyHandles(Class<?> adapterBaseCls) {
+        if (adapterBaseCls == null || adapterBaseCls == Object.class) {
+            return;
+        }
+        Method direct = AmppReflect.findMethodInHierarchy(adapterBaseCls, "notifyDataSetChanged", 0);
+        if (direct != null && direct.getReturnType() == void.class) {
+            adapterNotifyDataSetChangedMethod = direct;
+            return;
+        }
+        // Structural discovery via android.database.Observable (never obfuscated by R8).
+        for (Field f : adapterBaseCls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            if (Observable.class.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                adapterObservableField = f;
+                for (Method m : f.getType().getDeclaredMethods()) {
+                    if (Modifier.isStatic(m.getModifiers()) || m.isBridge() || m.isSynthetic()) {
+                        continue;
+                    }
+                    if (m.getParameterCount() == 0 && m.getReturnType() == void.class) {
+                        m.setAccessible(true);
+                        observableNotifyChangedMethod = m;
+                        break;
+                    }
+                }
+                if (observableNotifyChangedMethod != null) {
+                    return;
+                }
+            }
+        }
+        // Secondary fallback: sole public final void () method on RecyclerView.Adapter.
+        Method candidate = null;
+        for (Method m : adapterBaseCls.getDeclaredMethods()) {
+            int mods = m.getModifiers();
+            if (!Modifier.isStatic(mods)
+                    && Modifier.isPublic(mods)
+                    && Modifier.isFinal(mods)
+                    && !m.isBridge()
+                    && !m.isSynthetic()
+                    && m.getParameterCount() == 0
+                    && m.getReturnType() == void.class) {
+                if (candidate != null) {
+                    candidate = null;
+                    break;
+                }
+                candidate = m;
+            }
+        }
+        if (candidate != null) {
+            candidate.setAccessible(true);
+            adapterNotifyDataSetChangedMethod = candidate;
+        }
+    }
+
+    private static Field findFieldOfType(Class<?> ownerCls, Class<?> targetType) {
+        Class<?> current = ownerCls;
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (!Modifier.isStatic(f.getModifiers()) && targetType.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return null;
     }
 
     private static Field findRecyclerFieldOnFragment(Class<?> fragmentCls, Class<?> recyclerViewCls) {
@@ -1254,10 +1490,141 @@ final class TitleScopeHooks {
                     }
                 }
             }
+            if (preApplyCachedViewAliasesSync(handles, cfg, albumEntity, albumArtist, albumMediaId, albumAltIds, preCapturedRaw)) {
+                anyApplied = true;
+            }
         } catch (Throwable err) {
             context.log("preApplyCachedAliasesSync error", err);
         }
         return anyApplied;
+    }
+
+    private boolean preApplyCachedViewAliasesSync(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            Object albumEntity,
+            String rawAlbumArtist,
+            String albumMediaId,
+            Set<String> albumAltIds,
+            Map<Object, String[]> preCapturedRaw
+    ) {
+        if (mediaEntityGetViewsMethod == null || relationshipGetEntitiesMethod == null || albumEntity == null) {
+            return false;
+        }
+        Object viewsObj = invokeSafe(mediaEntityGetViewsMethod, albumEntity);
+        if (!(viewsObj instanceof Map<?, ?>)) {
+            return false;
+        }
+        Map<?, ?> views = (Map<?, ?>) viewsObj;
+        boolean anyApplied = false;
+        int visited = 0;
+
+        String correctedAlbumArtist = null;
+        if (albumMediaId != null) {
+            Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, false);
+            if (albumAlias != null) {
+                correctedAlbumArtist = AmppReflect.getStringFieldFast(aliasArtistField, albumAlias);
+            }
+        }
+        if (isBlank(correctedAlbumArtist) && !isBlank(rawAlbumArtist)) {
+            Object artistAlias = handles.lookupSharedOriginalArtistAlias(null, rawAlbumArtist);
+            if (artistAlias != null && isAliasObjectAllowedFast(cfg, artistAlias)) {
+                String candidate = AmppReflect.getStringFieldFast(aliasArtistField, artistAlias);
+                if (isBlank(candidate)) {
+                    candidate = AmppReflect.getStringFieldFast(aliasTitleField, artistAlias);
+                }
+                correctedAlbumArtist = candidate;
+            }
+        }
+
+        for (String viewKey : ALBUM_VIEW_KEYS) {
+            Object rel = views.get(viewKey);
+            if (rel == null) {
+                continue;
+            }
+            if ("more-by-artist".equals(viewKey)
+                    && !isBlank(correctedAlbumArtist)
+                    && relationshipGetTitleMethod != null
+                    && relationshipSetTitleMethod != null) {
+                String rawSectionTitle = invokeString(relationshipGetTitleMethod, rel);
+                String updatedTitle = replaceArtistInSectionTitle(rawSectionTitle, rawAlbumArtist, correctedAlbumArtist);
+                if (updatedTitle != null && !updatedTitle.equals(rawSectionTitle)) {
+                    invokeSafe(relationshipSetTitleMethod, rel, updatedTitle);
+                    anyApplied = true;
+                }
+            }
+            Object entitiesObj = invokeSafe(relationshipGetEntitiesMethod, rel);
+            if (!(entitiesObj instanceof Object[])) {
+                continue;
+            }
+            for (Object viewEntity : (Object[]) entitiesObj) {
+                if (viewEntity == null || visited >= MAX_ALBUM_VIEW_ENTITIES) {
+                    continue;
+                }
+                visited++;
+                Object attrs = invokeSafe(mediaEntityGetAttributesMethod, viewEntity);
+                if (attrs == null) {
+                    continue;
+                }
+                String[] snap = handles.attributeSnapshot(attrs);
+                String rawName = snap != null && !isBlank(snap[0])
+                        ? snap[0]
+                        : invokeString(attributesGetNameMethod, attrs);
+                String rawArtist = snap != null && !isBlank(snap[1])
+                        ? snap[1]
+                        : invokeString(attributesGetArtistNameMethod, attrs);
+                if (preCapturedRaw != null && !preCapturedRaw.containsKey(viewEntity)) {
+                    preCapturedRaw.put(viewEntity, new String[]{rawName, rawArtist, rawName});
+                }
+                String viewId = resolveEntityMediaId(handles, viewEntity);
+                if (viewId == null) {
+                    continue;
+                }
+                boolean isAlbumEntity = isAlbumMediaEntity(viewEntity);
+                Set<String> altIds = collectAlternateEntityMediaIds(handles, viewEntity, viewId);
+                Object cachedAlias = isAlbumEntity
+                        ? lookupCachedAlbumAlias(handles, cfg, viewId, altIds, false)
+                        : lookupCachedSongAlias(handles, cfg, viewId, altIds, null, null, rawName, false, false);
+                if (cachedAlias == null || !isAliasObjectAllowedFast(cfg, cachedAlias)) {
+                    continue;
+                }
+                if (!isAllowedForWesternGuard(cachedAlias, rawName, rawArtist)) {
+                    continue;
+                }
+                if (applyAliasToEntityAttributes(viewEntity, cachedAlias, isAlbumEntity)) {
+                    anyApplied = true;
+                }
+            }
+        }
+        return anyApplied;
+    }
+
+    private boolean isAlbumMediaEntity(Object entity) {
+        String type = invokeString(mediaEntityGetTypeMethod, entity);
+        if (isBlank(type)) {
+            return true;
+        }
+        String lower = type.toLowerCase(Locale.ROOT);
+        return lower.contains("album");
+    }
+
+    private boolean isAllowedForWesternGuard(Object alias, String rawTitle, String rawArtist) {
+        String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+        if (!ScopeConfig.isEnglishLanguage(lang)) {
+            return true;
+        }
+        if (ScopeConfig.containsKana(rawTitle) || ScopeConfig.containsHangul(rawTitle)
+                || ScopeConfig.containsKana(rawArtist) || ScopeConfig.containsHangul(rawArtist)) {
+            return false;
+        }
+        if (ScopeConfig.containsHan(rawTitle) || ScopeConfig.containsHan(rawArtist)) {
+            String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+            String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+            String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+            String effectiveTitle = !isBlank(aliasTitle) ? aliasTitle : aliasAlbum;
+            return ScopeConfig.isWesternRestorationAlias(effectiveTitle, aliasArtist, rawTitle, rawArtist);
+        }
+        return true;
     }
 
     private void onCollection2SetDataAsync(
@@ -1606,9 +1973,279 @@ final class TitleScopeHooks {
                 handles.schedule(Collections.singletonList(albumMediaId), handles.priorityActivePage, handles.modeOriginalFirst);
             }
         }
+        if (processCollection2AlbumViews(
+                handles,
+                cfg,
+                albumEntity,
+                session,
+                inferredAlbumLang,
+                albumArtist,
+                preCapturedRaw,
+                sessionRef
+        )) {
+            anyPreCachedApplied = true;
+        }
         if (anyPreCachedApplied || preAppliedAny) {
             scheduleCollection2Refresh(handles, session, 120L);
         }
+    }
+
+    private boolean processCollection2AlbumViews(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            Object albumEntity,
+            Collection2AlbumSession session,
+            String inferredAlbumLang,
+            String rawAlbumArtist,
+            Map<Object, String[]> preCapturedRaw,
+            WeakReference<Collection2AlbumSession> sessionRef
+    ) {
+        if (mediaEntityGetViewsMethod == null || relationshipGetEntitiesMethod == null || albumEntity == null) {
+            return false;
+        }
+        Object viewsObj = invokeSafe(mediaEntityGetViewsMethod, albumEntity);
+        if (!(viewsObj instanceof Map<?, ?>)) {
+            return false;
+        }
+        Map<?, ?> views = (Map<?, ?>) viewsObj;
+        boolean anyChanged = false;
+        int visited = 0;
+
+        List<String> pendingViewVisibleIds = new ArrayList<>();
+        List<String> videoIdsToSchedule = new ArrayList<>();
+
+        String correctedArtist = currentAlbumArtistName(albumEntity);
+        if (!isBlank(correctedArtist) && !correctedArtist.equals(rawAlbumArtist)) {
+            if (updateMoreByArtistTitleIfNeeded(albumEntity, session, correctedArtist)) {
+                anyChanged = true;
+            }
+        }
+
+        String albumKnownLang = !isBlank(inferredAlbumLang)
+                ? inferredAlbumLang
+                : handles.lookupKnownOriginalLanguage(null, rawAlbumArtist);
+        if (!isBlank(albumKnownLang) && !cfg.isLanguageAllowed(albumKnownLang)) {
+            albumKnownLang = null;
+        }
+
+        for (String viewKey : ALBUM_VIEW_KEYS) {
+            Object rel = views.get(viewKey);
+            if (rel == null) {
+                continue;
+            }
+            if ("more-by-artist".equals(viewKey) && session.rawMoreByArtistTitle == null && relationshipGetTitleMethod != null) {
+                session.rawMoreByArtistTitle = invokeString(relationshipGetTitleMethod, rel);
+            }
+            boolean sameArtistView = SAME_ARTIST_VIEW_KEYS.contains(viewKey);
+            Object entitiesObj = invokeSafe(relationshipGetEntitiesMethod, rel);
+            if (!(entitiesObj instanceof Object[])) {
+                continue;
+            }
+            for (Object viewEntity : (Object[]) entitiesObj) {
+                if (viewEntity == null || visited >= MAX_ALBUM_VIEW_ENTITIES) {
+                    continue;
+                }
+                visited++;
+                Object viewAttrs = invokeSafe(mediaEntityGetAttributesMethod, viewEntity);
+                if (viewAttrs == null) {
+                    continue;
+                }
+                String viewId = resolveEntityMediaId(handles, viewEntity);
+                if (viewId == null) {
+                    continue;
+                }
+                boolean isAlbumEntity = isAlbumMediaEntity(viewEntity);
+                String[] pre = preCapturedRaw != null ? preCapturedRaw.get(viewEntity) : null;
+                String[] snap = handles.attributeSnapshot(viewAttrs);
+                String rawTitle = firstNonBlank(pre != null ? pre[0] : null,
+                        snap != null ? snap[0] : null,
+                        invokeString(attributesGetNameMethod, viewAttrs));
+                String rawArtist = firstNonBlank(pre != null ? pre[1] : null,
+                        snap != null ? snap[1] : null,
+                        invokeString(attributesGetArtistNameMethod, viewAttrs));
+                List<String> viewGenres = new ArrayList<>();
+                collectAttributesGenres(viewAttrs, viewGenres);
+
+                Set<String> altIds = collectAlternateEntityMediaIds(handles, viewEntity, viewId);
+                if (!altIds.isEmpty()) {
+                    handles.mergeLookupIds(viewId, altIds);
+                    for (String altId : altIds) {
+                        session.aliasIdToPrimaryTrackId.putIfAbsent(altId, viewId);
+                        session.registeredLookupIds.add(altId);
+                        collection2SessionByMediaId.putIfAbsent(altId, sessionRef);
+                    }
+                }
+                handles.registerLibraryEntity(
+                        viewId,
+                        viewEntity,
+                        isAlbumEntity ? handles.kindAlbum : handles.kindSong,
+                        viewAttrs,
+                        false,
+                        true
+                );
+                session.viewEntitiesById.computeIfAbsent(viewId, k -> Collections.synchronizedList(new ArrayList<>()))
+                        .add(new WeakReference<>(viewEntity));
+                if (!viewId.equals(session.albumMediaId) && !session.trackEntitiesById.containsKey(viewId)) {
+                    collection2SessionByMediaId.put(viewId, sessionRef);
+                }
+                ViewItemMeta meta = session.viewItemMetaById.get(viewId);
+                if (meta == null) {
+                    meta = new ViewItemMeta(viewKey, rawTitle, rawArtist, viewGenres, sameArtistView, isAlbumEntity);
+                    session.viewItemMetaById.put(viewId, meta);
+                }
+                if (!session.rawTrackMetaById.containsKey(viewId)) {
+                    session.rawTrackMetaById.put(viewId, new String[]{rawTitle, rawArtist, isAlbumEntity ? rawTitle : null});
+                }
+
+                Object cachedAlias = isAlbumEntity
+                        ? lookupCachedAlbumAlias(handles, cfg, viewId, altIds, true)
+                        : lookupCachedSongAlias(handles, cfg, viewId, altIds, null, null, rawTitle, true, false);
+                if (cachedAlias != null
+                        && isAliasObjectAllowedFast(cfg, cachedAlias)
+                        && isAllowedForWesternGuard(cachedAlias, rawTitle, rawArtist)) {
+                    if (isAlbumEntity && aliasHasAlbumTitle(cachedAlias) && !handles.hasOriginalMetadata(viewId)) {
+                        handles.rememberOriginalMetadata(viewId, cachedAlias, true);
+                    } else if (!isAlbumEntity && aliasHasSongTitle(cachedAlias) && !handles.hasOriginalMetadata(viewId)) {
+                        handles.rememberOriginalMetadata(viewId, cachedAlias, true);
+                    }
+                    recordAliasInSearchIndex(viewId, rawTitle, rawArtist, isAlbumEntity ? rawTitle : null, cachedAlias);
+                    if (applyAliasToEntityAttributes(viewEntity, cachedAlias, isAlbumEntity)) {
+                        session.sortedViewsDirty.set(true);
+                        anyChanged = true;
+                    }
+                    session.lastAppliedSignatureById.put(viewId, aliasSignature(cachedAlias));
+                }
+
+                if (!handles.hasOriginalMetadata(viewId)) {
+                    pendingViewVisibleIds.add(viewId);
+                    if (!isAlbumEntity) {
+                        videoIdsToSchedule.add(viewId);
+                    } else if (sameArtistView) {
+                        if (!isBlank(albumKnownLang)
+                                && shouldTriggerDirectAlbumFetch(cfg, rawTitle, rawArtist, albumKnownLang)) {
+                            triggerViewAlbumFetch(handles, session, viewId, meta, albumKnownLang);
+                        } else {
+                            session.pendingSameArtistViewIds.add(viewId);
+                        }
+                    } else {
+                        String recLang = handles.lookupKnownOriginalLanguage(null, rawArtist);
+                        if (!isBlank(recLang) && !cfg.isLanguageAllowed(recLang)) {
+                            recLang = null;
+                        }
+                        if (isBlank(recLang)) {
+                            recLang = cfg.inferAlbumOriginalLanguage(viewGenres, rawTitle, rawArtist);
+                        }
+                        if (!isBlank(recLang)
+                                && shouldTriggerDirectAlbumFetch(cfg, rawTitle, rawArtist, recLang)) {
+                            triggerViewAlbumFetch(handles, session, viewId, meta, recLang);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!pendingViewVisibleIds.isEmpty()) {
+            handles.markVisible(pendingViewVisibleIds);
+            handles.enrichLibraryEntitiesForResolution(pendingViewVisibleIds);
+        }
+        if (!videoIdsToSchedule.isEmpty()) {
+            handles.schedule(videoIdsToSchedule, handles.priorityActivePage, handles.modeOriginalFirst);
+        }
+        if (anyChanged) {
+            session.sortedViewsDirty.set(true);
+        }
+        return anyChanged;
+    }
+
+    private void triggerViewAlbumFetch(
+            BridgeHandles handles,
+            Collection2AlbumSession session,
+            String viewId,
+            ViewItemMeta meta,
+            String language
+    ) {
+        if (handles == null || session == null || viewId == null || isBlank(language)) {
+            return;
+        }
+        if (meta != null && !meta.directTriggered.compareAndSet(false, true)) {
+            return;
+        }
+        if (handles.hasOriginalMetadata(viewId)) {
+            return;
+        }
+        handles.rememberOriginalLanguageForArtist(viewId, language);
+        handles.resetOriginalResolutionState(viewId);
+        albumTriggerCount.incrementAndGet();
+        if (!handles.resolveOriginalEntityForInApp(
+                viewId, handles.localizedEntityAlbum, language, false, handles.priorityActivePage)) {
+            handles.ensureOverride(viewId, false, handles.priorityActivePage, handles.modeOriginalFirst);
+        }
+    }
+
+    private String currentAlbumArtistName(Object albumEntity) {
+        if (albumEntity == null || mediaEntityGetAttributesMethod == null || attributesGetArtistNameMethod == null) {
+            return null;
+        }
+        Object attrs = invokeSafe(mediaEntityGetAttributesMethod, albumEntity);
+        return invokeString(attributesGetArtistNameMethod, attrs);
+    }
+
+    private boolean updateMoreByArtistTitleIfNeeded(
+            Object albumEntity,
+            Collection2AlbumSession session,
+            String correctedArtist
+    ) {
+        if (albumEntity == null
+                || session == null
+                || isBlank(correctedArtist)
+                || isBlank(session.rawAlbumArtist)
+                || mediaEntityGetViewsMethod == null
+                || relationshipGetTitleMethod == null
+                || relationshipSetTitleMethod == null) {
+            return false;
+        }
+        if (correctedArtist.trim().equals(session.lastAppliedMoreByArtistTitle)) {
+            return false;
+        }
+        Object viewsObj = invokeSafe(mediaEntityGetViewsMethod, albumEntity);
+        if (!(viewsObj instanceof Map<?, ?>)) {
+            return false;
+        }
+        Object rel = ((Map<?, ?>) viewsObj).get("more-by-artist");
+        if (rel == null) {
+            return false;
+        }
+        String curTitle = invokeString(relationshipGetTitleMethod, rel);
+        String baseTitle = !isBlank(session.rawMoreByArtistTitle) ? session.rawMoreByArtistTitle : curTitle;
+        if (isBlank(baseTitle)) {
+            return false;
+        }
+        String updated = replaceArtistInSectionTitle(baseTitle, session.rawAlbumArtist, correctedArtist.trim());
+        if (updated == null || updated.equals(curTitle)) {
+            return false;
+        }
+        invokeSafe(relationshipSetTitleMethod, rel, updated);
+        session.lastAppliedMoreByArtistTitle = correctedArtist.trim();
+        session.sortedViewsDirty.set(true);
+        return true;
+    }
+
+    static String replaceArtistInSectionTitle(String sectionTitle, String rawArtist, String correctedArtist) {
+        if (isBlank(sectionTitle) || isBlank(rawArtist) || isBlank(correctedArtist)) {
+            return sectionTitle;
+        }
+        String raw = rawArtist.trim();
+        String corrected = correctedArtist.trim();
+        if (raw.equals(corrected)) {
+            return sectionTitle;
+        }
+        if (sectionTitle.contains(corrected)) {
+            return sectionTitle;
+        }
+        if (!sectionTitle.contains(raw)) {
+            return sectionTitle;
+        }
+        return sectionTitle.replace(raw, corrected);
     }
 
     private void onCollection2Cleared(Object vm) {
@@ -1646,6 +2283,12 @@ final class TitleScopeHooks {
             WeakReference<Collection2AlbumSession> current = collection2SessionByMediaId.get(trackId);
             if (current != null && current.get() == session) {
                 collection2SessionByMediaId.remove(trackId, current);
+            }
+        }
+        for (String viewId : session.viewEntitiesById.keySet()) {
+            WeakReference<Collection2AlbumSession> current = collection2SessionByMediaId.get(viewId);
+            if (current != null && current.get() == session) {
+                collection2SessionByMediaId.remove(viewId, current);
             }
         }
         for (String lookupId : session.registeredLookupIds) {
@@ -2265,21 +2908,37 @@ final class TitleScopeHooks {
         String canonicalId = session.aliasIdToPrimaryTrackId.get(mediaId);
         String targetId = canonicalId != null ? canonicalId : mediaId;
         boolean isAlbum = targetId.equals(session.albumMediaId);
+        List<WeakReference<Object>> viewEntityRefs = session.viewEntitiesById.get(targetId);
+        boolean isViewItem = viewEntityRefs != null && !viewEntityRefs.isEmpty();
+        boolean isTrackItem = session.trackEntitiesById.containsKey(targetId);
 
         if (canonicalId != null && !canonicalId.equals(mediaId)) {
-            if ((!isAlbum && aliasHasSongTitle(alias)) || (isAlbum && aliasHasAlbumTitle(alias))) {
+            ViewItemMeta viewMeta = session.viewItemMetaById.get(targetId);
+            boolean expectAlbumTitle = isAlbum || (viewMeta != null && viewMeta.isAlbumEntity);
+            if ((!expectAlbumTitle && aliasHasSongTitle(alias)) || (expectAlbumTitle && aliasHasAlbumTitle(alias))) {
                 if (!handles.hasOriginalMetadata(targetId)) {
                     handles.rememberOriginalMetadata(targetId, alias, true);
                 }
             }
         }
 
+        ScopeConfig cfg = configRef.get();
         if (isAlbum) {
             recordAliasInSearchIndex(targetId, session.rawAlbumName, session.rawAlbumArtist, session.rawAlbumName, alias);
             if (aliasHasAlbumTitle(alias)) {
                 session.albumDirectAliasApplied.set(true);
             }
-        } else {
+            String correctedArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+            if (!isBlank(correctedArtist)) {
+                Object liveAlbum = vmGetDataMethod != null ? invokeSafe(vmGetDataMethod, vm) : null;
+                if (liveAlbum == null) {
+                    liveAlbum = session.albumEntityRef.get();
+                }
+                if (updateMoreByArtistTitleIfNeeded(liveAlbum, session, correctedArtist)) {
+                    scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
+                }
+            }
+        } else if (isTrackItem || !isViewItem) {
             String[] rawTrack = session.rawTrackMetaById.get(targetId);
             if (rawTrack != null) {
                 recordAliasInSearchIndex(targetId, rawTrack[0], rawTrack[1], rawTrack[2], alias);
@@ -2294,30 +2953,64 @@ final class TitleScopeHooks {
                 }
             }
         }
+
         String sig = aliasSignature(alias);
         String prevSig = session.lastAppliedSignatureById.get(targetId);
         if (!sig.equals(prevSig)) {
-            Object entity = isAlbum
-                    ? session.albumEntityRef.get()
-                    : (session.trackEntitiesById.get(targetId) != null
-                        ? session.trackEntitiesById.get(targetId).get()
-                        : null);
-            if (entity != null) {
-                applyAliasToEntityAttributes(entity, alias, isAlbum);
+            boolean appliedAny = false;
+            if (isAlbum) {
+                Object entity = session.albumEntityRef.get();
+                if (entity != null) {
+                    applyAliasToEntityAttributes(entity, alias, true);
+                    appliedAny = true;
+                }
+            } else if (isTrackItem) {
+                WeakReference<Object> trackRef = session.trackEntitiesById.get(targetId);
+                Object entity = trackRef != null ? trackRef.get() : null;
+                if (entity != null) {
+                    applyAliasToEntityAttributes(entity, alias, false);
+                    appliedAny = true;
+                }
             }
-            handles.applyAliasToEntityRefs(targetId, alias);
-            if (!targetId.equals(mediaId)) {
-                handles.applyAliasToEntityRefs(mediaId, alias);
+            if (isViewItem) {
+                ViewItemMeta meta = session.viewItemMetaById.get(targetId);
+                boolean viewIsAlbum = meta == null || meta.isAlbumEntity;
+                String rawViewTitle = meta != null ? meta.rawTitle : null;
+                String rawViewArtist = meta != null ? meta.rawArtist : null;
+                if (isAllowedForWesternGuard(alias, rawViewTitle, rawViewArtist)) {
+                    recordAliasInSearchIndex(targetId, rawViewTitle, rawViewArtist, viewIsAlbum ? rawViewTitle : null, alias);
+                    synchronized (viewEntityRefs) {
+                        for (WeakReference<Object> ref : viewEntityRefs) {
+                            Object viewEntity = ref != null ? ref.get() : null;
+                            if (viewEntity != null && applyAliasToEntityAttributes(viewEntity, alias, viewIsAlbum)) {
+                                appliedAny = true;
+                            }
+                        }
+                    }
+                    if (appliedAny) {
+                        session.sortedViewsDirty.set(true);
+                    }
+                }
             }
-            session.lastAppliedSignatureById.put(targetId, sig);
-            albumTriggerCount.incrementAndGet();
-            scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
+            if (appliedAny || isAlbum || isTrackItem) {
+                handles.applyAliasToEntityRefs(targetId, alias);
+                if (!targetId.equals(mediaId)) {
+                    handles.applyAliasToEntityRefs(mediaId, alias);
+                }
+                session.lastAppliedSignatureById.put(targetId, sig);
+                albumTriggerCount.incrementAndGet();
+                scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
+            }
         }
 
-        if (!isAlbum) {
+        if (!isAlbum && isTrackItem) {
             if (!session.albumDirectAliasApplied.get()) {
                 Object albumEntity = session.albumEntityRef.get();
-                if (albumEntity != null && applyTrackAliasToAlbumEntity(albumEntity, alias, configRef.get())) {
+                if (albumEntity != null && applyTrackAliasToAlbumEntity(albumEntity, alias, cfg)) {
+                    String correctedArtist = currentAlbumArtistName(albumEntity);
+                    if (!isBlank(correctedArtist)) {
+                        updateMoreByArtistTitleIfNeeded(albumEntity, session, correctedArtist);
+                    }
                     albumTriggerCount.incrementAndGet();
                     scheduleCollection2Refresh(handles, session, REFRESH_DEBOUNCE_MS);
                 }
@@ -2327,13 +3020,33 @@ final class TitleScopeHooks {
     }
 
     private void triggerAlbumHeaderResolution(BridgeHandles handles, Collection2AlbumSession session, Object trackAlias) {
+        String language = AmppReflect.getStringFieldFast(aliasLanguageField, trackAlias);
+        ScopeConfig cfg = configRef.get();
+        if (!isBlank(language) && cfg.isLanguageAllowed(language) && !session.pendingSameArtistViewIds.isEmpty()) {
+            List<String> drained = new ArrayList<>();
+            Iterator<String> it = session.pendingSameArtistViewIds.iterator();
+            while (it.hasNext()) {
+                String id = it.next();
+                it.remove();
+                if (id != null) {
+                    drained.add(id);
+                }
+            }
+            for (String viewId : drained) {
+                ViewItemMeta meta = session.viewItemMetaById.get(viewId);
+                String rawTitle = meta != null ? meta.rawTitle : null;
+                String rawArtist = meta != null ? meta.rawArtist : null;
+                if (shouldTriggerDirectAlbumFetch(cfg, rawTitle, rawArtist, language)) {
+                    triggerViewAlbumFetch(handles, session, viewId, meta, language);
+                }
+            }
+        }
         if (session.albumMediaId == null || !session.headerTriggered.compareAndSet(false, true)) {
             return;
         }
         if (handles.hasOriginalMetadata(session.albumMediaId)) {
             return;
         }
-        String language = AmppReflect.getStringFieldFast(aliasLanguageField, trackAlias);
         if (!isBlank(language)) {
             handles.rememberOriginalLanguageForArtist(session.albumMediaId, language);
         }
@@ -2346,17 +3059,71 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Apple Music 7.1.0-1635 Library Details (资料库 - 歌曲 等) Optimization
+    // 4. Apple Music 7.1.0-1635 Library Details / Recently Added / Library Tab
     // -------------------------------------------------------------------------
 
     private void installLibraryDetailsHooks(ClassLoader hostLoader) {
-        Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
-        if (libFragCls == null) {
-            context.log("LibraryDetailsPageFragment not found", null);
-            return;
+        String[] fragNames = new String[]{
+                CLS_LIBRARY_DETAILS_PAGE_FRAGMENT,
+                CLS_LIBRARY_RECENTLY_ADDED_FRAGMENT,
+                CLS_LIBRARY_FRAGMENT
+        };
+        for (String name : fragNames) {
+            Class<?> fragCls = AmppReflect.loadClassOrNull(hostLoader, name);
+            if (fragCls == null) {
+                context.log("Library fragment not found: " + name, null);
+                continue;
+            }
+            installLibraryFragmentHooks(fragCls);
         }
 
-        Method onResumeMethod = AmppReflect.findMethodInHierarchy(libFragCls, "onResume", 0);
+        Class<?> recyclerCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
+        if (recyclerCls != null) {
+            Method setScrollStateMethod = AmppReflect.findMethodInHierarchy(recyclerCls, "setScrollState", 1);
+            if (setScrollStateMethod != null
+                    && setScrollStateMethod.getParameterTypes().length == 1
+                    && setScrollStateMethod.getParameterTypes()[0] == int.class
+                    && registerObserve(setScrollStateMethod, new PluginObserver() {
+                @Override
+                public void after(PluginObservation call) {
+                    try {
+                        if (call.getThrowable() != null) {
+                            return;
+                        }
+                        Object receiver = call.getReceiver();
+                        if (!(receiver instanceof ViewGroup)) {
+                            return;
+                        }
+                        LibraryDetailsSession session = librarySessionsByRecyclerView.get(receiver);
+                        if (session == null || session.destroyed) {
+                            return;
+                        }
+                        Object[] args = call.getArguments();
+                        int state = (args != null && args.length > 0 && args[0] instanceof Integer)
+                                ? ((Integer) args[0]).intValue()
+                                : -1;
+                        session.scrollState = state;
+                        if (state == 0) {
+                            ArtistSortState sortState = findArtistSortStateForSession(session);
+                            if (sortState != null && sortState.resortPending.compareAndSet(true, false)) {
+                                scheduleArtistResort(session, sortState, ARTIST_RESORT_IDLE_DELAY_MS);
+                            }
+                        }
+                        if (!configRef.get().optimizeLibrarySongs || session.isRebinding) {
+                            return;
+                        }
+                        requestLibraryScan(session, state != 0);
+                    } catch (Throwable ignored) {
+                    }
+                }
+            })) {
+                libraryHookCount++;
+            }
+        }
+    }
+
+    private void installLibraryFragmentHooks(Class<?> fragCls) {
+        Method onResumeMethod = AmppReflect.findMethodInHierarchy(fragCls, "onResume", 0);
         if (onResumeMethod != null && registerObserve(onResumeMethod, new PluginObserver() {
             @Override
             public void after(PluginObservation call) {
@@ -2385,7 +3152,7 @@ final class TitleScopeHooks {
             libraryHookCount++;
         }
 
-        Method onDestroyViewMethod = AmppReflect.findMethodInHierarchy(libFragCls, "onDestroyView", 0);
+        Method onDestroyViewMethod = AmppReflect.findMethodInHierarchy(fragCls, "onDestroyView", 0);
         if (onDestroyViewMethod != null && registerObserve(onDestroyViewMethod, new PluginObserver() {
             @Override
             public void before(PluginObservation call) {
@@ -2400,40 +3167,31 @@ final class TitleScopeHooks {
         })) {
             libraryHookCount++;
         }
+    }
 
-        Class<?> recyclerCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
-        if (recyclerCls != null) {
-            Method setScrollStateMethod = AmppReflect.findMethodInHierarchy(recyclerCls, "setScrollState", 1);
-            if (setScrollStateMethod != null
-                    && setScrollStateMethod.getParameterTypes().length == 1
-                    && setScrollStateMethod.getParameterTypes()[0] == int.class
-                    && registerObserve(setScrollStateMethod, new PluginObserver() {
-                @Override
-                public void after(PluginObservation call) {
-                    try {
-                        if (call.getThrowable() != null || !configRef.get().optimizeLibrarySongs) {
-                            return;
-                        }
-                        Object receiver = call.getReceiver();
-                        if (!(receiver instanceof ViewGroup)) {
-                            return;
-                        }
-                        LibraryDetailsSession session = librarySessionsByRecyclerView.get(receiver);
-                        if (session == null || session.destroyed || session.isRebinding) {
-                            return;
-                        }
-                        Object[] args = call.getArguments();
-                        int state = (args != null && args.length > 0 && args[0] instanceof Integer)
-                                ? ((Integer) args[0]).intValue()
-                                : -1;
-                        requestLibraryScan(session, state != 0);
-                    } catch (Throwable ignored) {
-                    }
-                }
-            })) {
-                libraryHookCount++;
-            }
+    private ViewGroup resolveRecyclerViewFromFragment(Object fragment) {
+        if (fragment == null) {
+            return null;
         }
+        Class<?> fragCls = fragment.getClass();
+        Object accessor = recyclerAccessorByFragClass.get(fragCls);
+        if (accessor == null) {
+            Method getter = AmppReflect.findMethodInHierarchy(fragCls, "getRecyclerView", 0);
+            if (getter != null && ViewGroup.class.isAssignableFrom(getter.getReturnType())) {
+                accessor = getter;
+            } else {
+                Field field = findRecyclerFieldOnFragment(fragCls, recyclerViewCls);
+                accessor = field != null ? field : Boolean.FALSE;
+            }
+            recyclerAccessorByFragClass.putIfAbsent(fragCls, accessor);
+        }
+        Object rvObj = null;
+        if (accessor instanceof Method) {
+            rvObj = invokeSafe((Method) accessor, fragment);
+        } else if (accessor instanceof Field) {
+            rvObj = AmppReflect.getFieldFast((Field) accessor, fragment);
+        }
+        return rvObj instanceof ViewGroup ? (ViewGroup) rvObj : null;
     }
 
     private Handler getMainHandler() {
@@ -2445,14 +3203,13 @@ final class TitleScopeHooks {
     }
 
     private void attachAndTriggerLibraryScan(Object fragment) {
-        if (fragment == null || libFragRecyclerField == null) {
+        if (fragment == null) {
             return;
         }
-        Object rvObj = AmppReflect.getFieldFast(libFragRecyclerField, fragment);
-        if (!(rvObj instanceof ViewGroup)) {
+        ViewGroup recyclerView = resolveRecyclerViewFromFragment(fragment);
+        if (recyclerView == null) {
             return;
         }
-        ViewGroup recyclerView = (ViewGroup) rvObj;
 
         LibraryDetailsSession existing = librarySessionsByFragment.get(fragment);
         if (existing != null && !existing.destroyed && existing.recyclerViewRef.get() == recyclerView) {
@@ -2667,7 +3424,16 @@ final class TitleScopeHooks {
             }
 
             Object alias = handles.effectiveAlias(mediaId);
-            if (alias != null && isAliasObjectAllowedFast(cfg, alias)) {
+            boolean isArtistItem = modelArtistItemCls != null && modelArtistItemCls.isInstance(item);
+            boolean isAlbumItem = modelAlbumCls != null && modelAlbumCls.isInstance(item);
+            String rawTitle = rawItemMeta != null ? rawItemMeta[0] : null;
+            String rawArtist = rawItemMeta != null && rawItemMeta.length > 1 ? rawItemMeta[1] : null;
+            if (alias == null && isArtistItem) {
+                alias = handles.lookupSharedOriginalArtistAlias(mediaId, !isBlank(rawArtist) ? rawArtist : rawTitle);
+            }
+            if (alias != null
+                    && isAliasObjectAllowedFast(cfg, alias)
+                    && isAllowedForWesternGuard(alias, rawTitle, rawArtist)) {
                 if (rawItemMeta != null) {
                     recordAliasInSearchIndex(mediaId, rawItemMeta[0], rawItemMeta[1], rawItemMeta[2], alias);
                 }
@@ -2679,6 +3445,9 @@ final class TitleScopeHooks {
                     applyAliasToLibraryItem(handles, item, alias);
                     session.lastAppliedSignatureByItem.put(item, scopedSig);
                     session.lastAppliedSignatureByMediaId.put(mediaId, sig);
+                    if (isArtistItem && cfg.optimizeArtistSorting) {
+                        notifyArtistAliasUpdated(session, mediaId, rawArtist, rawTitle, alias);
+                    }
                 }
                 if (itemNeedsApply || bindingNeedsRebind) {
                     session.lastAppliedSignatureByBinding.put(binding, scopedSig);
@@ -2691,6 +3460,47 @@ final class TitleScopeHooks {
             // artist-only/localized aliases until confirmed original metadata exists.
             if (!handles.hasOriginalMetadata(mediaId)) {
                 pendingVisibleIds.add(mediaId);
+                if (isAlbumItem && session.directAlbumResolveIds.add(mediaId)) {
+                    Object memAlbum = handles.cachedOriginalEntityInMemory("ENTITY_ALBUM", mediaId);
+                    if (memAlbum != null
+                            && isAliasObjectAllowedFast(cfg, memAlbum)
+                            && isAllowedForWesternGuard(memAlbum, rawTitle, rawArtist)) {
+                        handles.rememberOriginalMetadata(mediaId, memAlbum, true);
+                        applyAliasToLibraryItem(handles, item, memAlbum);
+                        String sig = aliasSignature(memAlbum);
+                        String scopedSig = mediaId + ":" + sig;
+                        session.lastAppliedSignatureByItem.put(item, scopedSig);
+                        session.lastAppliedSignatureByBinding.put(binding, scopedSig);
+                        session.lastAppliedSignatureByMediaId.put(mediaId, sig);
+                        bindingsToRebind.add(binding);
+                        if (rawItemMeta != null) {
+                            recordAliasInSearchIndex(mediaId, rawItemMeta[0], rawItemMeta[1], rawItemMeta[2], memAlbum);
+                        }
+                    } else {
+                        String genreName = invokeString(albumItemGetGenreNameMethod, item);
+                        String targetLang = handles.lookupKnownOriginalLanguage(null, rawArtist);
+                        if (!isBlank(targetLang) && !cfg.isLanguageAllowed(targetLang)) {
+                            targetLang = null;
+                        }
+                        if (isBlank(targetLang)) {
+                            List<String> genres = !isBlank(genreName)
+                                    ? Collections.singletonList(genreName.trim())
+                                    : null;
+                            targetLang = cfg.inferAlbumOriginalLanguage(genres, rawTitle, rawArtist);
+                        }
+                        if (!isBlank(targetLang)
+                                && shouldTriggerDirectAlbumFetch(cfg, rawTitle, rawArtist, targetLang)) {
+                            handles.rememberOriginalLanguageForArtist(mediaId, targetLang);
+                            handles.resetOriginalResolutionState(mediaId);
+                            handles.resolveOriginalEntityForInApp(
+                                    mediaId, handles.localizedEntityAlbum, targetLang, false, handles.priorityVisible
+                            );
+                            libraryTriggerCount.incrementAndGet();
+                        } else {
+                            session.directAlbumResolveIds.remove(mediaId);
+                        }
+                    }
+                }
                 if (idsToResolve.size() < MAX_LIBRARY_BATCH_IDS) {
                     Integer prevAttemptsObj = session.scheduleAttempts.get(mediaId);
                     int prevAttempts = prevAttemptsObj != null ? prevAttemptsObj.intValue() : 0;
@@ -2721,7 +3531,7 @@ final class TitleScopeHooks {
                 session.isRebinding = false;
             }
             if (!anyDirectRebound) {
-                invokeSafe(libFragRefreshAdapterMethod, session.fragmentRef.get(), -1);
+                fallbackNotifyLibraryFragment(session, rv);
             }
             libraryTriggerCount.addAndGet(bindingsToRebind.size());
         }
@@ -2759,19 +3569,28 @@ final class TitleScopeHooks {
         if (rawItemMeta == null) {
             rawItemMeta = handles.accountMetadata(mediaId);
         }
-        if (rawItemMeta != null && targetAlias != null && isAliasObjectAllowedFast(cfg, targetAlias)) {
-            recordAliasInSearchIndex(
-                    mediaId,
-                    rawItemMeta[0],
-                    rawItemMeta[1],
-                    rawItemMeta.length > 2 ? rawItemMeta[2] : null,
-                    targetAlias
-            );
-        }
-        String sig = aliasSignature(targetAlias);
-        if (!sig.equals(session.lastAppliedSignatureByMediaId.get(mediaId))) {
-            session.pendingRebindMediaIds.add(mediaId);
-            scheduleLibraryRebind(handles, session, LIBRARY_REBIND_DEBOUNCE_MS);
+        String rawTitle = rawItemMeta != null ? rawItemMeta[0] : null;
+        String rawArtist = rawItemMeta != null && rawItemMeta.length > 1 ? rawItemMeta[1] : null;
+        if (targetAlias != null
+                && isAliasObjectAllowedFast(cfg, targetAlias)
+                && isAllowedForWesternGuard(targetAlias, rawTitle, rawArtist)) {
+            if (rawItemMeta != null) {
+                recordAliasInSearchIndex(
+                        mediaId,
+                        rawItemMeta[0],
+                        rawItemMeta[1],
+                        rawItemMeta.length > 2 ? rawItemMeta[2] : null,
+                        targetAlias
+                );
+            }
+            if (cfg.optimizeArtistSorting) {
+                notifyArtistAliasUpdated(session, mediaId, rawArtist, rawTitle, targetAlias);
+            }
+            String sig = aliasSignature(targetAlias);
+            if (!sig.equals(session.lastAppliedSignatureByMediaId.get(mediaId))) {
+                session.pendingRebindMediaIds.add(mediaId);
+                scheduleLibraryRebind(handles, session, LIBRARY_REBIND_DEBOUNCE_MS);
+            }
         }
     }
 
@@ -2812,8 +3631,13 @@ final class TitleScopeHooks {
             WeakReference<Object> itemRef = session.itemsByMediaId.get(id);
             Object cachedItem = itemRef != null ? itemRef.get() : null;
             if (cachedItem != null) {
+                String[] rawItemMeta = session.rawMetaByMediaId.get(id);
+                String rawTitle = rawItemMeta != null ? rawItemMeta[0] : null;
+                String rawArtist = rawItemMeta != null && rawItemMeta.length > 1 ? rawItemMeta[1] : null;
                 Object eff = handles.effectiveAlias(id);
-                if (eff != null && isAliasObjectAllowedFast(cfg, eff)) {
+                if (eff != null
+                        && isAliasObjectAllowedFast(cfg, eff)
+                        && isAllowedForWesternGuard(eff, rawTitle, rawArtist)) {
                     applyAliasToLibraryItem(handles, cachedItem, eff);
                     String sig = aliasSignature(eff);
                     session.lastAppliedSignatureByItem.put(cachedItem, id + ":" + sig);
@@ -2847,8 +3671,16 @@ final class TitleScopeHooks {
                 if (!handles.hasOriginalMetadata(mediaId)) {
                     stillPendingVisibleIds.add(mediaId);
                 }
+                String[] rawItemMeta = session.rawMetaByMediaId.get(mediaId);
+                String rawTitle = rawItemMeta != null ? rawItemMeta[0] : null;
+                String rawArtist = rawItemMeta != null && rawItemMeta.length > 1 ? rawItemMeta[1] : null;
                 Object eff = handles.effectiveAlias(mediaId);
-                if (eff == null || !isAliasObjectAllowedFast(cfg, eff)) {
+                if (eff == null && modelArtistItemCls != null && modelArtistItemCls.isInstance(item)) {
+                    eff = handles.lookupSharedOriginalArtistAlias(mediaId, !isBlank(rawArtist) ? rawArtist : rawTitle);
+                }
+                if (eff == null
+                        || !isAliasObjectAllowedFast(cfg, eff)
+                        || !isAllowedForWesternGuard(eff, rawTitle, rawArtist)) {
                     continue;
                 }
                 String sig = aliasSignature(eff);
@@ -2872,7 +3704,7 @@ final class TitleScopeHooks {
         }
 
         if (directUnavailable && !drained.isEmpty()) {
-            invokeSafe(libFragRefreshAdapterMethod, session.fragmentRef.get(), -1);
+            fallbackNotifyLibraryFragment(session, rv);
         }
         if (rebound > 0) {
             libraryTriggerCount.addAndGet(rebound);
@@ -2882,6 +3714,38 @@ final class TitleScopeHooks {
             if (nowMs - session.lastVisibleKeepAliveAtMs >= LIBRARY_VISIBLE_KEEPALIVE_MS) {
                 session.lastVisibleKeepAliveAtMs = nowMs;
                 handles.markVisible(stillPendingVisibleIds);
+            }
+        }
+    }
+
+    private void fallbackNotifyLibraryFragment(LibraryDetailsSession session, ViewGroup rv) {
+        Object fragment = session != null ? session.fragmentRef.get() : null;
+        if (fragment != null
+                && libDetailsFragCls != null
+                && libDetailsFragCls.isInstance(fragment)
+                && libFragRefreshAdapterMethod != null) {
+            invokeSafe(libFragRefreshAdapterMethod, fragment, Integer.valueOf(-1));
+            return;
+        }
+        notifyAdapterDataSetChanged(rv);
+    }
+
+    private void notifyAdapterDataSetChanged(ViewGroup rv) {
+        if (rv == null || recyclerGetAdapterMethod == null) {
+            return;
+        }
+        Object adapter = invokeSafe(recyclerGetAdapterMethod, rv);
+        if (adapter == null) {
+            return;
+        }
+        if (adapterNotifyDataSetChangedMethod != null) {
+            invokeSafe(adapterNotifyDataSetChangedMethod, adapter);
+            return;
+        }
+        if (adapterObservableField != null && observableNotifyChangedMethod != null) {
+            Object observable = AmppReflect.getFieldFast(adapterObservableField, adapter);
+            if (observable != null) {
+                invokeSafe(observableNotifyChangedMethod, observable);
             }
         }
     }
@@ -3011,6 +3875,20 @@ final class TitleScopeHooks {
             long persistentId,
             String hostMediaId
     ) {
+        return selectCatalogMediaIdCandidate(
+                subStoreId, rawId, null, assetAdamId, reportingAdamId, persistentId, hostMediaId
+        );
+    }
+
+    static String selectCatalogMediaIdCandidate(
+            String subStoreId,
+            String rawId,
+            String cloudId,
+            long assetAdamId,
+            long reportingAdamId,
+            long persistentId,
+            String hostMediaId
+    ) {
         String persistentStr = persistentId > 0L ? String.valueOf(persistentId) : null;
         if (isCatalogIdCandidate(subStoreId, persistentStr)) {
             return subStoreId.trim();
@@ -3029,6 +3907,9 @@ final class TitleScopeHooks {
         }
         if (isCatalogIdCandidate(rawId, persistentStr)) {
             return rawId.trim();
+        }
+        if (isCatalogIdCandidate(cloudId, persistentStr)) {
+            return cloudId.trim();
         }
         if (isCatalogIdCandidate(hostMediaId, persistentStr)) {
             return hostMediaId.trim();
@@ -3049,6 +3930,12 @@ final class TitleScopeHooks {
         String subStoreId = subStoreObj instanceof String ? (String) subStoreObj : null;
         Object rawIdObj = invokeSafe(itemGetIdMethod, item);
         String rawId = rawIdObj instanceof String ? (String) rawIdObj : null;
+        String cloudId = null;
+        if (albumItemGetCloudIdMethod != null && albumItemGetCloudIdMethod.getDeclaringClass().isInstance(item)) {
+            cloudId = invokeString(albumItemGetCloudIdMethod, item);
+        } else if (artistItemGetCloudIdMethod != null && artistItemGetCloudIdMethod.getDeclaringClass().isInstance(item)) {
+            cloudId = invokeString(artistItemGetCloudIdMethod, item);
+        }
         Object assetObj = invokeSafe(itemGetAssetAdamIdMethod, item);
         long assetAdamId = assetObj instanceof Long ? ((Long) assetObj).longValue() : 0L;
         Object reportingObj = invokeSafe(itemGetReportingAdamIdMethod, item);
@@ -3057,14 +3944,14 @@ final class TitleScopeHooks {
         long persistentId = persistentObj instanceof Long ? ((Long) persistentObj).longValue() : 0L;
 
         String direct = selectCatalogMediaIdCandidate(
-                subStoreId, rawId, assetAdamId, reportingAdamId, persistentId, null
+                subStoreId, rawId, cloudId, assetAdamId, reportingAdamId, persistentId, null
         );
         if (direct != null) {
             return direct;
         }
         String hostMediaId = handles != null ? handles.contentItemMediaId(item) : null;
         return selectCatalogMediaIdCandidate(
-                subStoreId, rawId, assetAdamId, reportingAdamId, persistentId, hostMediaId
+                subStoreId, rawId, cloudId, assetAdamId, reportingAdamId, persistentId, hostMediaId
         );
     }
 
@@ -3139,7 +4026,7 @@ final class TitleScopeHooks {
             final Collection2AlbumSession session,
             long delayMs
     ) {
-        if ((vmRefreshStateMethod == null && vmRefreshDataMethod == null)
+        if ((vmRefreshStateMethod == null && vmRefreshDataMethod == null && albumVmGetSortedViewsMethod == null)
                 || handles.mainHandler == null
                 || session.cancelled) {
             return;
@@ -3188,9 +4075,211 @@ final class TitleScopeHooks {
                     context.log("collection2 publishHeader invoke error", err);
                 }
             }
+            if (session.sortedViewsDirty.compareAndSet(true, false)) {
+                refreshAlbumSortedViews(vm, albumEntity, session);
+            }
         };
         session.pendingRefreshRunnable = task;
         handles.mainHandler.postDelayed(task, delayMs);
+    }
+
+    private void refreshAlbumSortedViews(Object vm, Object albumEntity, Collection2AlbumSession session) {
+        if (vm == null
+                || albumVmGetSortedViewsMethod == null
+                || !albumVmGetSortedViewsMethod.getDeclaringClass().isInstance(vm)) {
+            return;
+        }
+        try {
+            Object readonlyFlow = invokeSafe(albumVmGetSortedViewsMethod, vm);
+            if (readonlyFlow == null) {
+                return;
+            }
+            Object innerFlow = resolveInnerMutableStateFlow(readonlyFlow);
+            if (innerFlow == null || mutableFlowSetValueMethod == null) {
+                return;
+            }
+            List<?> rawSections = null;
+            if (albumEntity != null
+                    && albumVmBuildSortedViewsMethod != null
+                    && albumVmBuildSortedViewsMethod.getParameterTypes()[0].isInstance(albumEntity)) {
+                Object built = invokeSafe(albumVmBuildSortedViewsMethod, vm, albumEntity);
+                if (built instanceof List<?> && !((List<?>) built).isEmpty()) {
+                    rawSections = (List<?>) built;
+                }
+            }
+            if (rawSections == null && mutableFlowGetValueMethod != null) {
+                Object current = invokeSafe(mutableFlowGetValueMethod, innerFlow);
+                if (current instanceof List<?>) {
+                    rawSections = (List<?>) current;
+                }
+            }
+            if (rawSections == null || rawSections.isEmpty()) {
+                return;
+            }
+            Set<String> validKeys = collectAlbumViewKeys(albumEntity);
+            List<Object> rebuilt = new ArrayList<>(rawSections.size());
+            for (Object section : rawSections) {
+                if (section == null) {
+                    continue;
+                }
+                Object cloned = rebuildViewSectionObject(section, validKeys);
+                rebuilt.add(cloned != null ? cloned : section);
+            }
+            VersionedSectionList<Object> versioned = new VersionedSectionList<>(
+                    session.sortedViewsVersion.incrementAndGet(), rebuilt);
+            mutableFlowSetValueMethod.invoke(innerFlow, versioned);
+        } catch (Throwable err) {
+            context.log("refreshAlbumSortedViews error", err);
+        }
+    }
+
+    private Object resolveInnerMutableStateFlow(Object readonlyFlow) {
+        Field cachedField = sortedViewsInnerFlowField;
+        if (cachedField != null && mutableFlowSetValueMethod != null) {
+            Object inner = AmppReflect.getFieldFast(cachedField, readonlyFlow);
+            if (inner != null && mutableFlowSetValueMethod.getDeclaringClass().isInstance(inner)) {
+                return inner;
+            }
+        }
+        return findMutableStateFlowRecursive(readonlyFlow, 0);
+    }
+
+    private Object findMutableStateFlowRecursive(Object candidate, int depth) {
+        if (candidate == null || depth > 2) {
+            return null;
+        }
+        Class<?> cls = candidate.getClass();
+        Method setVal = AmppReflect.findMethodInHierarchy(cls, "setValue", 1);
+        Method getVal = AmppReflect.findMethodInHierarchy(cls, "getValue", 0);
+        if (setVal != null && getVal != null && setVal.getReturnType() == void.class) {
+            mutableFlowSetValueMethod = setVal;
+            mutableFlowGetValueMethod = getVal;
+            return candidate;
+        }
+        Class<?> current = cls;
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Object val = AmppReflect.getFieldFast(f, candidate);
+                if (val == null || val == candidate) {
+                    continue;
+                }
+                Object found = findMutableStateFlowRecursive(val, depth + 1);
+                if (found != null) {
+                    if (depth == 0) {
+                        sortedViewsInnerFlowField = f;
+                    }
+                    return found;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private Set<String> collectAlbumViewKeys(Object albumEntity) {
+        Set<String> keys = new HashSet<>(ALBUM_VIEW_KEY_SET);
+        if (albumEntity != null && mediaEntityGetViewsMethod != null) {
+            Object viewsObj = invokeSafe(mediaEntityGetViewsMethod, albumEntity);
+            if (viewsObj instanceof Map<?, ?>) {
+                for (Object k : ((Map<?, ?>) viewsObj).keySet()) {
+                    if (k instanceof String) {
+                        keys.add((String) k);
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    private Object rebuildViewSectionObject(Object section, Set<String> validViewKeys) {
+        try {
+            if (!ensureViewSectionMeta(section, validViewKeys)) {
+                return null;
+            }
+            String key = (String) viewSectionKeyField.get(section);
+            String title = (String) viewSectionTitleField.get(section);
+            Object entitiesObj = viewSectionEntitiesField.get(section);
+            ArrayList<?> entitiesCopy = entitiesObj instanceof Collection<?>
+                    ? new ArrayList<>((Collection<?>) entitiesObj)
+                    : new ArrayList<>();
+            boolean hasNext = viewSectionHasNextField.getBoolean(section);
+            return viewSectionCtor.newInstance(key, title, entitiesCopy, Boolean.valueOf(hasNext));
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private boolean ensureViewSectionMeta(Object sample, Set<String> validViewKeys) {
+        if (viewSectionCtor != null
+                && viewSectionKeyField != null
+                && viewSectionTitleField != null
+                && viewSectionEntitiesField != null
+                && viewSectionHasNextField != null
+                && viewSectionCtor.getDeclaringClass().isInstance(sample)) {
+            return true;
+        }
+        Class<?> cls = sample.getClass();
+        Constructor<?> matchedCtor = null;
+        for (Constructor<?> c : cls.getDeclaredConstructors()) {
+            Class<?>[] p = c.getParameterTypes();
+            if (p.length == 4
+                    && p[0] == String.class
+                    && p[1] == String.class
+                    && ArrayList.class.isAssignableFrom(p[2])
+                    && p[3] == boolean.class) {
+                c.setAccessible(true);
+                matchedCtor = c;
+                break;
+            }
+        }
+        if (matchedCtor == null) {
+            return false;
+        }
+        List<Field> strFields = new ArrayList<>(2);
+        Field arrField = null;
+        Field boolField = null;
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            f.setAccessible(true);
+            if (f.getType() == String.class) {
+                strFields.add(f);
+            } else if (ArrayList.class.isAssignableFrom(f.getType())) {
+                arrField = f;
+            } else if (f.getType() == boolean.class) {
+                boolField = f;
+            }
+        }
+        if (strFields.size() != 2 || arrField == null || boolField == null) {
+            return false;
+        }
+        Field keyF = null;
+        Field titleF = null;
+        String v0 = AmppReflect.getStringFieldFast(strFields.get(0), sample);
+        String v1 = AmppReflect.getStringFieldFast(strFields.get(1), sample);
+        boolean m0 = v0 != null && validViewKeys.contains(v0);
+        boolean m1 = v1 != null && validViewKeys.contains(v1);
+        if (m0 && !m1) {
+            keyF = strFields.get(0);
+            titleF = strFields.get(1);
+        } else if (m1 && !m0) {
+            keyF = strFields.get(1);
+            titleF = strFields.get(0);
+        } else {
+            // Unambiguous fallback: Kotlin data class synthetic order matches ctor params (a, b).
+            keyF = strFields.get(0);
+            titleF = strFields.get(1);
+        }
+        viewSectionCtor = matchedCtor;
+        viewSectionKeyField = keyF;
+        viewSectionTitleField = titleF;
+        viewSectionEntitiesField = arrField;
+        viewSectionHasNextField = boolField;
+        return true;
     }
 
     private void bumpTracksArrayReference(Object albumEntity) {
@@ -3534,12 +4623,14 @@ final class TitleScopeHooks {
         final Map<Object, String> lastAppliedSignatureByBinding = Collections.synchronizedMap(new WeakHashMap<>());
         final Map<String, String> lastAppliedSignatureByMediaId = new ConcurrentHashMap<>();
         final Set<String> pendingRebindMediaIds = ConcurrentHashMap.newKeySet();
+        final Set<String> directAlbumResolveIds = ConcurrentHashMap.newKeySet();
         final AtomicBoolean scanScheduled = new AtomicBoolean(false);
         final AtomicBoolean rebindScheduled = new AtomicBoolean(false);
         volatile long firstDeferredScanAtMs = 0L;
         volatile long lastVisibleKeepAliveAtMs = 0L;
         volatile int bridgeRetryCount = 0;
         volatile int emptyChildrenRetryCount = 0;
+        volatile int scrollState = 0;
         volatile boolean isRebinding = false;
         volatile boolean destroyed = false;
 
@@ -3576,10 +4667,17 @@ final class TitleScopeHooks {
         final Map<String, TrackSlotCarry> trackSlots;
         final Set<String> registeredLookupIds;
         final Map<String, String> lastAppliedSignatureById;
+        final Map<String, List<WeakReference<Object>>> viewEntitiesById = new ConcurrentHashMap<>();
+        final Map<String, ViewItemMeta> viewItemMetaById = new ConcurrentHashMap<>();
+        final Set<String> pendingSameArtistViewIds = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean sortedViewsDirty = new AtomicBoolean(false);
+        final AtomicLong sortedViewsVersion = new AtomicLong(0L);
         final AtomicBoolean refreshScheduled = new AtomicBoolean(false);
         final AtomicBoolean headerTriggered = new AtomicBoolean(false);
         final AtomicBoolean albumDirectAliasApplied;
         final boolean hasWesternTrackMark;
+        volatile String rawMoreByArtistTitle = null;
+        volatile String lastAppliedMoreByArtistTitle = null;
         volatile boolean cancelled = false;
         volatile Runnable pendingRefreshRunnable = null;
 
@@ -3618,6 +4716,1196 @@ final class TitleScopeHooks {
             this.albumDirectAliasApplied = new AtomicBoolean(albumDirectAliasApplied);
             this.hasWesternTrackMark = hasWesternTrackMark;
         }
+    }
+
+    static final class VersionedSectionList<E> extends ArrayList<E> {
+        final long version;
+
+        VersionedSectionList(long version, Collection<? extends E> items) {
+            super(items);
+            this.version = version;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof VersionedSectionList<?>)) {
+                return false;
+            }
+            return this.version == ((VersionedSectionList<?>) o).version;
+        }
+
+        @Override
+        public int hashCode() {
+            return Long.hashCode(version);
+        }
+    }
+
+    private static final class ViewItemMeta {
+        final String viewKey;
+        final String rawTitle;
+        final String rawArtist;
+        final List<String> genres;
+        final boolean sameArtistView;
+        final boolean isAlbumEntity;
+        final AtomicBoolean directTriggered = new AtomicBoolean(false);
+
+        ViewItemMeta(
+                String viewKey,
+                String rawTitle,
+                String rawArtist,
+                List<String> genres,
+                boolean sameArtistView,
+                boolean isAlbumEntity
+        ) {
+            this.viewKey = viewKey;
+            this.rawTitle = rawTitle;
+            this.rawArtist = rawArtist;
+            this.genres = genres;
+            this.sameArtistView = sameArtistView;
+            this.isAlbumEntity = isAlbumEntity;
+        }
+    }
+
+    private static final class ArtistSortState {
+        final WeakReference<Object> dbiRef;
+        volatile WeakReference<Object> dataSourceRef;
+        final int itemCount;
+        final String[] rawNames;
+        final String[] catalogIds;
+        volatile String[] resolvedDisplayNames;
+        volatile int[] sortedToNative;
+        volatile List<ArtistSectionSorter.SectionSpec> sectionSpecs;
+        volatile Vector<Object> sectionsVector;
+        final List<ArtistSectionSorter.SectionSpec> nativeSectionsSnapshot;
+        volatile boolean active = true;
+        volatile boolean sortingEnabled = true;
+        final AtomicBoolean resortPending = new AtomicBoolean(false);
+        final AtomicBoolean resortScheduled = new AtomicBoolean(false);
+
+        ArtistSortState(
+                Object dbi,
+                int itemCount,
+                String[] rawNames,
+                String[] catalogIds,
+                String[] resolvedDisplayNames,
+                int[] sortedToNative,
+                List<ArtistSectionSorter.SectionSpec> sectionSpecs,
+                Vector<Object> sectionsVector,
+                List<ArtistSectionSorter.SectionSpec> nativeSectionsSnapshot
+        ) {
+            this.dbiRef = new WeakReference<>(dbi);
+            this.itemCount = itemCount;
+            this.rawNames = rawNames;
+            this.catalogIds = catalogIds;
+            this.resolvedDisplayNames = resolvedDisplayNames;
+            this.sortedToNative = sortedToNative;
+            this.sectionSpecs = sectionSpecs;
+            this.sectionsVector = sectionsVector;
+            this.nativeSectionsSnapshot = nativeSectionsSnapshot;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4b. Apple Music 7.1.0-1635 Library Artists Dynamic Re-sorting
+    // -------------------------------------------------------------------------
+
+    private void installLibraryArtistSortHooks(ClassLoader hostLoader) {
+        Class<?> vmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_VIEW_MODEL);
+        if (vmCls == null) {
+            context.log("artist sort: LibraryDetailsViewModel not found", null);
+            return;
+        }
+
+        Method createDsMethod = findLibraryDataSourceFactory(vmCls);
+        if (createDsMethod == null) {
+            context.log("artist sort: createDataSource(Ldbi,int,String,long,String) not found", null);
+            return;
+        }
+
+        Class<?>[] params = createDsMethod.getParameterTypes();
+        dbiBaseCls = params[0];
+        r9bBaseCls = createDsMethod.getReturnType();
+        dbiGetItemCountMethod = AmppReflect.findMethodInHierarchy(dbiBaseCls, "getItemCount", 0);
+        dbiGetItemAtIndexMethod = AmppReflect.findMethodInHierarchy(dbiBaseCls, "getItemAtIndex", 1);
+        dbiGetSectionsMethod = findUniqueZeroArgMethodReturning(dbiBaseCls, Vector.class);
+        r9bBuildSectionHeadersMethod = findUniqueOneArgMethod(r9bBaseCls, Vector.class, ArrayList.class);
+        if (r9bBuildSectionHeadersMethod == null) {
+            r9bBuildSectionHeadersMethod = findUniqueOneArgMethod(r9bBaseCls, Vector.class, List.class);
+        }
+        r9bGetItemCountMethod = AmppReflect.findMethodInHierarchy(r9bBaseCls, "getItemCount", 0);
+        r9bIsEnabledMethod = AmppReflect.findMethodInHierarchy(r9bBaseCls, "isEnabled", 0);
+
+        if (dbiGetItemCountMethod == null
+                || dbiGetItemAtIndexMethod == null
+                || dbiGetSectionsMethod == null
+                || r9bBuildSectionHeadersMethod == null
+                || r9bGetItemCountMethod == null) {
+            context.log(
+                    "artist sort structural targets incomplete: count=" + (dbiGetItemCountMethod != null)
+                            + ", itemAt=" + (dbiGetItemAtIndexMethod != null)
+                            + ", sections=" + (dbiGetSectionsMethod != null)
+                            + ", buildHeaders=" + (r9bBuildSectionHeadersMethod != null)
+                            + ", r9bCount=" + (r9bGetItemCountMethod != null),
+                    null
+            );
+            return;
+        }
+
+        if (registerIntercept(dbiGetSectionsMethod, PluginHooks.PRIORITY_HIGH, this::interceptDbiGetSections)) {
+            libraryHookCount++;
+        }
+
+        if (registerIntercept(createDsMethod, PluginHooks.PRIORITY_HIGH, chain -> {
+            ArtistSortState preparedState = null;
+            try {
+                ScopeConfig cfg = configRef.get();
+                Object[] args = chain.getArgs();
+                if (cfg.optimizeArtistSorting
+                        && args != null
+                        && args.length == 5
+                        && args[0] != null
+                        && dbiBaseCls.isInstance(args[0])
+                        && args[1] instanceof Integer
+                        && ((Integer) args[1]).intValue() == ARTIST_PAGE_CONTENT_TYPE) {
+                    Object vm = chain.getThisObject();
+                    boolean showAlbumsList = vm != null
+                            && libDetailsVmIsShowAlbumsListMethod != null
+                            && Boolean.TRUE.equals(invokeSafe(libDetailsVmIsShowAlbumsListMethod, vm));
+                    if (!showAlbumsList) {
+                        preparedState = prepareArtistSortStateBeforeDataSource(args[0], cfg);
+                    }
+                }
+            } catch (Throwable err) {
+                context.log("artist sort prepare error", err);
+            }
+
+            Object ds = chain.proceed();
+
+            try {
+                if (preparedState != null && ds != null && r9bBaseCls.isInstance(ds)) {
+                    preparedState.dataSourceRef = new WeakReference<>(ds);
+                    artistSortStatesByDataSource.put(ds, preparedState);
+                    resolveSectionedDataSourceMeta(ds, preparedState.sectionsVector, preparedState.itemCount);
+                }
+            } catch (Throwable err) {
+                context.log("artist sort post-createDataSource error", err);
+            }
+            return ds;
+        })) {
+            libraryHookCount++;
+        }
+    }
+
+    private Object interceptDbiGetSections(PluginChain chain) throws Throwable {
+        if (!Boolean.TRUE.equals(bypassArtistSort.get())) {
+            ArtistSortState state = artistSortStatesByDbi.get(chain.getThisObject());
+            if (state != null && state.active && state.sortingEnabled) {
+                Vector<Object> vec = state.sectionsVector;
+                if (vec != null && !vec.isEmpty()) {
+                    return new Vector<>(vec);
+                }
+            }
+        }
+        return chain.proceed();
+    }
+
+    private Method findLibraryDataSourceFactory(Class<?> vmCls) {
+        for (Method m : AmppReflect.findAllMethodsByName(vmCls, "createDataSource")) {
+            Class<?>[] params = m.getParameterTypes();
+            if (params.length != 5) {
+                continue;
+            }
+            if (params[1] == int.class
+                    && params[2] == String.class
+                    && params[3] == long.class
+                    && params[4] == String.class
+                    && !params[0].isPrimitive()
+                    && !params[0].getName().contains("MediaApiSearchResultsResponse")
+                    && !m.getReturnType().isPrimitive()
+                    && m.getReturnType() != Object.class) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    private static Method findUniqueZeroArgMethodReturning(Class<?> owner, Class<?> returnType) {
+        if (owner == null || returnType == null) {
+            return null;
+        }
+        Method match = null;
+        Class<?> current = owner;
+        while (current != null && current != Object.class) {
+            for (Method m : current.getDeclaredMethods()) {
+                if (m.isBridge() || m.isSynthetic() || Modifier.isStatic(m.getModifiers())) {
+                    continue;
+                }
+                if (m.getParameterCount() == 0 && returnType.equals(m.getReturnType())) {
+                    if (match != null && !match.getName().equals(m.getName())) {
+                        return null;
+                    }
+                    if (match == null) {
+                        m.setAccessible(true);
+                        match = m;
+                    }
+                }
+            }
+            if (match != null) {
+                return match;
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method findUniqueOneArgMethod(Class<?> owner, Class<?> argType, Class<?> returnType) {
+        if (owner == null || argType == null || returnType == null) {
+            return null;
+        }
+        Method match = null;
+        Class<?> current = owner;
+        while (current != null && current != Object.class) {
+            for (Method m : current.getDeclaredMethods()) {
+                if (m.isBridge() || m.isSynthetic() || Modifier.isStatic(m.getModifiers())) {
+                    continue;
+                }
+                if (m.getParameterCount() == 1
+                        && argType.equals(m.getParameterTypes()[0])
+                        && returnType.equals(m.getReturnType())) {
+                    if (match != null && !match.getName().equals(m.getName())) {
+                        return null;
+                    }
+                    if (match == null) {
+                        m.setAccessible(true);
+                        match = m;
+                    }
+                }
+            }
+            if (match != null) {
+                return match;
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private ArtistSortState prepareArtistSortStateBeforeDataSource(Object dbi, ScopeConfig cfg) {
+        int itemCount = invokeInt(dbiGetItemCountMethod, dbi, -1);
+        if (itemCount <= 0 || itemCount > MAX_ARTIST_SORT_ITEMS) {
+            return null;
+        }
+
+        String[] rawNames;
+        String[] catalogIds;
+        String[] displayNames;
+        List<ArtistSectionSorter.SectionSpec> nativeSpecs;
+        BridgeHandles handles = bridgeHandles;
+
+        Boolean prevBypass = bypassArtistSort.get();
+        bypassArtistSort.set(Boolean.TRUE);
+        try {
+            Object item0 = invokeSafe(dbiGetItemAtIndexMethod, dbi, Integer.valueOf(0));
+            if (item0 == null || modelArtistItemCls == null || !modelArtistItemCls.isInstance(item0)) {
+                return null;
+            }
+            Object rawSectionsObj = invokeSafe(dbiGetSectionsMethod, dbi);
+            if (!(rawSectionsObj instanceof Vector<?>) || ((Vector<?>) rawSectionsObj).isEmpty()) {
+                return null;
+            }
+            Vector<?> nativeSections = (Vector<?>) rawSectionsObj;
+            if (!ensureSectionModelMeta(nativeSections, itemCount)) {
+                return null;
+            }
+            nativeSpecs = snapshotSectionSpecs(nativeSections);
+            if (nativeSpecs.isEmpty()) {
+                return null;
+            }
+
+            rawNames = new String[itemCount];
+            catalogIds = new String[itemCount];
+            displayNames = new String[itemCount];
+            for (int i = 0; i < itemCount; i++) {
+                Object item = (i == 0) ? item0 : invokeSafe(dbiGetItemAtIndexMethod, dbi, Integer.valueOf(i));
+                if (item == null) {
+                    rawNames[i] = "";
+                    catalogIds[i] = null;
+                    displayNames[i] = "";
+                    continue;
+                }
+                String raw = invokeString(itemGetArtistNameMethod, item);
+                if (isBlank(raw)) {
+                    raw = invokeString(itemGetTitleMethod, item);
+                }
+                raw = raw != null ? raw : "";
+                String catId = resolveContentItemCatalogMediaId(handles, item);
+                rawNames[i] = raw;
+                catalogIds[i] = catId;
+                displayNames[i] = resolveArtistDisplayName(handles, cfg, catId, raw);
+            }
+        } finally {
+            if (prevBypass == null) {
+                bypassArtistSort.remove();
+            } else {
+                bypassArtistSort.set(prevBypass);
+            }
+        }
+
+        List<ArtistSectionSorter.ArtistEntry> entries = new ArrayList<>(itemCount);
+        for (int i = 0; i < itemCount; i++) {
+            entries.add(new ArtistSectionSorter.ArtistEntry(i, rawNames[i], displayNames[i]));
+        }
+        ArtistSectionSorter.LocaleBucketizer bucketizer =
+                ArtistSectionSorter.createDefaultBucketizer(Locale.getDefault());
+        ArtistSectionSorter.SortResult result = ArtistSectionSorter.sort(entries, bucketizer);
+        Vector<Object> sortedSections = buildLkbiVector(result.sections);
+        if (sortedSections == null || sortedSections.isEmpty()) {
+            return null;
+        }
+
+        if (!ensureArtistDbiHooksInstalled(dbi.getClass())) {
+            return null;
+        }
+
+        ArtistSortState state = new ArtistSortState(
+                dbi,
+                itemCount,
+                rawNames,
+                catalogIds,
+                displayNames,
+                result.sortedToNative,
+                result.sections,
+                sortedSections,
+                nativeSpecs
+        );
+        artistSortStatesByDbi.put(dbi, state);
+        return state;
+    }
+
+    private boolean ensureArtistDbiHooksInstalled(Class<?> dbiCls) {
+        if (dbiCls == null) {
+            return false;
+        }
+        if (!hookedArtistDbiClasses.add(dbiCls)) {
+            return true;
+        }
+        Method getItemMethod = AmppReflect.findMethodInHierarchy(dbiCls, "getItemAtIndex", 1);
+        if (getItemMethod == null || Modifier.isAbstract(getItemMethod.getModifiers())) {
+            hookedArtistDbiClasses.remove(dbiCls);
+            return false;
+        }
+        boolean hooked = registerIntercept(getItemMethod, PluginHooks.PRIORITY_HIGH, chain -> {
+            int reqIdx = -1;
+            int nativeIdx = -1;
+            Object[] modifiedArgs = null;
+            ArtistSortState state = null;
+            try {
+                if (!Boolean.TRUE.equals(bypassArtistSort.get())) {
+                    state = artistSortStatesByDbi.get(chain.getThisObject());
+                    if (state != null && state.active && state.sortingEnabled) {
+                        Object[] args = chain.getArgs();
+                        if (args != null && args.length == 1 && args[0] instanceof Integer) {
+                            reqIdx = ((Integer) args[0]).intValue();
+                            int[] map = state.sortedToNative;
+                            nativeIdx = (map != null && reqIdx >= 0 && reqIdx < map.length) ? map[reqIdx] : reqIdx;
+                            if (nativeIdx != reqIdx) {
+                                modifiedArgs = new Object[]{Integer.valueOf(nativeIdx)};
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            Object item = (modifiedArgs != null) ? chain.proceed(modifiedArgs) : chain.proceed();
+
+            try {
+                if (item != null && state != null && state.active && state.sortingEnabled) {
+                    String[] disp = state.resolvedDisplayNames;
+                    String[] raw = state.rawNames;
+                    if (disp != null && raw != null && nativeIdx >= 0 && nativeIdx < disp.length) {
+                        String target = disp[nativeIdx];
+                        if (!isBlank(target) && !target.equals(raw[nativeIdx])) {
+                            applyArtistDisplayNameToItem(item, target);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            return item;
+        });
+        if (!hooked) {
+            hookedArtistDbiClasses.remove(dbiCls);
+            return false;
+        }
+        libraryHookCount++;
+
+        if (dbiGetSectionsMethod != null) {
+            Method concreteSections = findUniqueZeroArgMethodReturning(dbiCls, Vector.class);
+            if (concreteSections != null
+                    && !Modifier.isAbstract(concreteSections.getModifiers())
+                    && !concreteSections.getDeclaringClass().equals(dbiGetSectionsMethod.getDeclaringClass())) {
+                if (registerIntercept(concreteSections, PluginHooks.PRIORITY_HIGH, this::interceptDbiGetSections)) {
+                    libraryHookCount++;
+                }
+            }
+        }
+        return true;
+    }
+
+    private boolean ensureSectionModelMeta(Vector<?> nativeSections, int totalItems) {
+        if (sectionModelCls != null
+                && sectionTitleField != null
+                && sectionLocationField != null
+                && sectionCountField != null) {
+            return true;
+        }
+        Object s0 = null;
+        Object s1 = null;
+        for (Object elem : nativeSections) {
+            if (elem == null) {
+                continue;
+            }
+            if (s0 == null) {
+                s0 = elem;
+            } else {
+                s1 = elem;
+                break;
+            }
+        }
+        if (s0 == null) {
+            return false;
+        }
+        Class<?> cls = s0.getClass();
+        Constructor<?> ctor = null;
+        try {
+            ctor = cls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+        }
+
+        Field titleF = null;
+        List<Field> longFields = new ArrayList<>(2);
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            if (f.getType() == String.class && titleF == null) {
+                f.setAccessible(true);
+                titleF = f;
+            } else if (f.getType() == long.class) {
+                f.setAccessible(true);
+                longFields.add(f);
+            }
+        }
+        if (titleF == null || longFields.size() != 2) {
+            return false;
+        }
+
+        Field locF = null;
+        Field cntF = null;
+        Field f0 = longFields.get(0);
+        Field f1 = longFields.get(1);
+        try {
+            long s0f0 = f0.getLong(s0);
+            long s0f1 = f1.getLong(s0);
+            if (s1 != null) {
+                long s1f0 = f0.getLong(s1);
+                long s1f1 = f1.getLong(s1);
+                if (s0f0 == 0L && s1f0 == s0f1) {
+                    locF = f0;
+                    cntF = f1;
+                } else if (s0f1 == 0L && s1f1 == s0f0) {
+                    locF = f1;
+                    cntF = f0;
+                }
+            } else if (totalItems > 0) {
+                if (s0f0 == 0L && s0f1 == totalItems) {
+                    locF = f0;
+                    cntF = f1;
+                } else if (s0f1 == 0L && s0f0 == totalItems) {
+                    locF = f1;
+                    cntF = f0;
+                }
+            }
+            if (locF == null || cntF == null) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+            return false;
+        }
+
+        sectionModelCls = cls;
+        sectionModelCtor = ctor;
+        sectionTitleField = titleF;
+        sectionLocationField = locF;
+        sectionCountField = cntF;
+        return true;
+    }
+
+    private List<ArtistSectionSorter.SectionSpec> snapshotSectionSpecs(Vector<?> sections) {
+        if (sections == null || sectionTitleField == null || sectionLocationField == null || sectionCountField == null) {
+            return Collections.emptyList();
+        }
+        List<ArtistSectionSorter.SectionSpec> specs = new ArrayList<>(sections.size());
+        for (Object sec : sections) {
+            if (sec == null) {
+                continue;
+            }
+            try {
+                String title = (String) sectionTitleField.get(sec);
+                long start = sectionLocationField.getLong(sec);
+                long count = sectionCountField.getLong(sec);
+                specs.add(new ArtistSectionSorter.SectionSpec(title, start, count));
+            } catch (Throwable ignored) {
+            }
+        }
+        return specs;
+    }
+
+    static Object allocateSectionModel(Class<?> cls) {
+        if (cls == null) {
+            return null;
+        }
+        try {
+            Constructor<?> ctor = cls.getDeclaredConstructor();
+            ctor.setAccessible(true);
+            return ctor.newInstance();
+        } catch (NoSuchMethodException ignored) {
+        } catch (Throwable ignored) {
+        }
+
+        initZeroArgAllocators();
+        if (unsafeInstance != null && unsafeAllocateInstanceMethod != null) {
+            try {
+                return unsafeAllocateInstanceMethod.invoke(unsafeInstance, cls);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (oisNewInstanceMethod != null) {
+            try {
+                return oisNewInstanceMethod.invoke(null, cls, Object.class);
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static void initZeroArgAllocators() {
+        if (!ALLOCATOR_INIT.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+            theUnsafe.setAccessible(true);
+            Object inst = theUnsafe.get(null);
+            Method alloc = unsafeCls.getMethod("allocateInstance", Class.class);
+            if (inst != null && alloc != null) {
+                unsafeInstance = inst;
+                unsafeAllocateInstanceMethod = alloc;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method oisNew = java.io.ObjectInputStream.class.getDeclaredMethod(
+                    "newInstance", Class.class, Class.class);
+            oisNew.setAccessible(true);
+            oisNewInstanceMethod = oisNew;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private Vector<Object> buildLkbiVector(List<ArtistSectionSorter.SectionSpec> specs) {
+        if (specs == null
+                || specs.isEmpty()
+                || sectionModelCls == null
+                || sectionTitleField == null
+                || sectionLocationField == null
+                || sectionCountField == null) {
+            return null;
+        }
+        Vector<Object> vec = new Vector<>(specs.size());
+        for (ArtistSectionSorter.SectionSpec spec : specs) {
+            Object obj = null;
+            if (sectionModelCtor != null) {
+                try {
+                    obj = sectionModelCtor.newInstance();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (obj == null) {
+                obj = allocateSectionModel(sectionModelCls);
+            }
+            if (obj == null) {
+                return null;
+            }
+            try {
+                sectionTitleField.set(obj, spec.title);
+                sectionLocationField.setLong(obj, spec.startIndex);
+                sectionCountField.setLong(obj, spec.count);
+                vec.add(obj);
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        return vec;
+    }
+
+    private void resolveSectionedDataSourceMeta(Object ds, Vector<?> sections, int dbiCount) {
+        if (ds == null || sections == null || sections.isEmpty() || r9bBaseCls == null) {
+            return;
+        }
+        if (r9bHeaderMapField != null && r9bHeaderPositionsField != null && r9bSectionCountField != null) {
+            return;
+        }
+
+        Field dbiF = r9bDbiField;
+        Field headerMapF = r9bHeaderMapField;
+        List<Integer> expectedHeaderPositions = null;
+        int minHeaderKey = -1;
+        List<Field> intCandidates = new ArrayList<>();
+        List<Field> lruFields = new ArrayList<>();
+        List<Method> lruClearMethods = new ArrayList<>();
+        List<Field> listFields = new ArrayList<>();
+
+        Class<?> current = r9bBaseCls;
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                try {
+                    if (f.getType() == int.class) {
+                        if (!Modifier.isFinal(f.getModifiers()) && f.getInt(ds) == sections.size()) {
+                            intCandidates.add(f);
+                        }
+                        continue;
+                    }
+                    Object val = f.get(ds);
+                    if (val == null) {
+                        continue;
+                    }
+                    if (dbiF == null && dbiBaseCls != null && dbiBaseCls.isInstance(val)) {
+                        dbiF = f;
+                    }
+                    if (val instanceof Map<?, ?>) {
+                        Map<?, ?> map = (Map<?, ?>) val;
+                        if (headerMapF == null
+                                && commonHeaderItemCls != null
+                                && containsCommonHeaderValue(map)) {
+                            headerMapF = f;
+                            List<Integer> keys = new ArrayList<>();
+                            for (Object k : map.keySet()) {
+                                if (k instanceof Integer) {
+                                    keys.add((Integer) k);
+                                }
+                            }
+                            Collections.sort(keys);
+                            expectedHeaderPositions = keys;
+                            minHeaderKey = keys.isEmpty() ? -1 : keys.get(0).intValue();
+                            continue;
+                        }
+                    }
+                    if (val instanceof List<?>) {
+                        listFields.add(f);
+                        continue;
+                    }
+                    Method clearM = findZeroArgClearMethod(val.getClass());
+                    if (clearM != null) {
+                        lruFields.add(f);
+                        lruClearMethods.add(clearM);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            current = current.getSuperclass();
+        }
+
+        if (headerMapF == null) {
+            return;
+        }
+        if (expectedHeaderPositions == null) {
+            try {
+                Object mapObj = headerMapF.get(ds);
+                if (mapObj instanceof Map<?, ?>) {
+                    List<Integer> keys = new ArrayList<>();
+                    for (Object k : ((Map<?, ?>) mapObj).keySet()) {
+                        if (k instanceof Integer) {
+                            keys.add((Integer) k);
+                        }
+                    }
+                    Collections.sort(keys);
+                    expectedHeaderPositions = keys;
+                    minHeaderKey = keys.isEmpty() ? -1 : keys.get(0).intValue();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        Field headerPosF = r9bHeaderPositionsField;
+        if (headerPosF == null && expectedHeaderPositions != null) {
+            for (Field lf : listFields) {
+                try {
+                    List<?> list = (List<?>) lf.get(ds);
+                    if (list != null && list.size() == sections.size() && list.equals(expectedHeaderPositions)) {
+                        headerPosF = lf;
+                        break;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        Field sectionCountF = r9bSectionCountField;
+        if (sectionCountF == null) {
+            if (intCandidates.size() == 1) {
+                sectionCountF = intCandidates.get(0);
+            } else if (intCandidates.size() > 1) {
+                int baseItemCount = invokeInt(r9bGetItemCountMethod, ds, -1);
+                for (Field f : intCandidates) {
+                    try {
+                        int orig = f.getInt(ds);
+                        if (minHeaderKey > 0 && orig == minHeaderKey) {
+                            continue;
+                        }
+                        if (baseItemCount >= 0 && r9bIsEnabledMethod != null) {
+                            try {
+                                f.setInt(ds, 0);
+                                boolean stillEnabled = Boolean.TRUE.equals(invokeSafe(r9bIsEnabledMethod, ds));
+                                int probedCount = invokeInt(r9bGetItemCountMethod, ds, -1);
+                                if (stillEnabled && probedCount == baseItemCount - orig) {
+                                    sectionCountF = f;
+                                    break;
+                                }
+                            } finally {
+                                f.setInt(ds, orig);
+                            }
+                        } else if (orig != dbiCount) {
+                            sectionCountF = f;
+                            break;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }
+        }
+
+        // Remove headerMapF from lruFields if it happened to be added before discovery.
+        List<Field> cleanLruFields = new ArrayList<>();
+        List<Method> cleanLruClears = new ArrayList<>();
+        for (int i = 0; i < lruFields.size(); i++) {
+            if (!lruFields.get(i).equals(headerMapF)) {
+                cleanLruFields.add(lruFields.get(i));
+                cleanLruClears.add(lruClearMethods.get(i));
+            }
+        }
+
+        if (dbiF != null) {
+            r9bDbiField = dbiF;
+        }
+        r9bHeaderMapField = headerMapF;
+        if (headerPosF != null) {
+            r9bHeaderPositionsField = headerPosF;
+        }
+        if (sectionCountF != null) {
+            r9bSectionCountField = sectionCountF;
+        }
+        if (!cleanLruFields.isEmpty()) {
+            r9bLruCacheFields = cleanLruFields.toArray(new Field[0]);
+            r9bLruClearMethods = cleanLruClears.toArray(new Method[0]);
+        }
+    }
+
+    private boolean containsCommonHeaderValue(Map<?, ?> map) {
+        if (map.isEmpty() || commonHeaderItemCls == null) {
+            return false;
+        }
+        for (Object v : map.values()) {
+            if (v != null && commonHeaderItemCls.isInstance(v)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Method findZeroArgClearMethod(Class<?> cls) {
+        if (cls == null || cls == Object.class) {
+            return null;
+        }
+        Method clearM = AmppReflect.findMethodInHierarchy(cls, "clear", 0);
+        if (clearM != null && clearM.getReturnType() == void.class) {
+            return clearM;
+        }
+        Method evictM = AmppReflect.findMethodInHierarchy(cls, "evictAll", 0);
+        if (evictM != null && evictM.getReturnType() == void.class) {
+            return evictM;
+        }
+        return null;
+    }
+
+    private String resolveArtistDisplayName(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String catalogId,
+            String rawName
+    ) {
+        String fallback = rawName != null ? rawName : "";
+        if (cfg == null) {
+            return fallback;
+        }
+        if (handles != null) {
+            if (isPositiveDigits(catalogId)) {
+                Object eff = handles.effectiveAlias(catalogId);
+                String resolved = extractAllowedArtistName(cfg, eff, rawName);
+                if (!isBlank(resolved)) {
+                    return resolved;
+                }
+                if (handles.storeOriginalMetadataMap != null) {
+                    Object stored = handles.storeOriginalMetadataMap.get(catalogId);
+                    resolved = extractAllowedArtistName(cfg, stored, rawName);
+                    if (!isBlank(resolved)) {
+                        return resolved;
+                    }
+                }
+            }
+            Object shared = handles.lookupSharedOriginalArtistAlias(catalogId, rawName);
+            String resolved = extractAllowedArtistName(cfg, shared, rawName);
+            if (!isBlank(resolved)) {
+                return resolved;
+            }
+            if (isPositiveDigits(catalogId)) {
+                Object memArtist = handles.cachedOriginalEntityInMemory("ENTITY_ARTIST", catalogId);
+                resolved = extractAllowedArtistName(cfg, memArtist, rawName);
+                if (!isBlank(resolved)) {
+                    return resolved;
+                }
+            }
+        }
+        String indexed = searchIndex.findCorrectedArtistByRawName(rawName);
+        if (!isBlank(indexed) && cfg.isAliasAllowed(null, null, indexed)) {
+            if (ScopeConfig.containsKana(rawName) || ScopeConfig.containsHangul(rawName)) {
+                if (!ScopeConfig.containsCjkKanaOrHangul(indexed)) {
+                    return fallback;
+                }
+            } else if (ScopeConfig.containsHan(rawName) && !ScopeConfig.containsCjkKanaOrHangul(indexed)) {
+                if (!ScopeConfig.isWesternRestorationAlias(null, indexed, null, rawName)) {
+                    return fallback;
+                }
+            }
+            return indexed.trim();
+        }
+        return fallback;
+    }
+
+    private String extractAllowedArtistName(ScopeConfig cfg, Object alias, String rawName) {
+        if (alias == null || !isAliasObjectAllowedFast(cfg, alias)) {
+            return null;
+        }
+        if (!isAllowedForWesternGuard(alias, rawName, rawName)) {
+            return null;
+        }
+        String artist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+        if (isBlank(artist)) {
+            artist = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+        }
+        return !isBlank(artist) ? artist.trim() : null;
+    }
+
+    private void applyArtistDisplayNameToItem(Object item, String displayName) {
+        if (item == null || isBlank(displayName)) {
+            return;
+        }
+        String curArtist = invokeString(itemGetArtistNameMethod, item);
+        if (!displayName.equals(curArtist)) {
+            invokeSafe(itemSetArtistNameMethod, item, displayName);
+        }
+        String curTitle = invokeString(itemGetTitleMethod, item);
+        if (!displayName.equals(curTitle)) {
+            invokeSafe(itemSetTitleMethod, item, displayName);
+        }
+    }
+
+    private ArtistSortState findArtistSortStateForSession(LibraryDetailsSession session) {
+        if (session == null || r9bBaseCls == null) {
+            return null;
+        }
+        ViewGroup rv = session.recyclerViewRef.get();
+        if (rv != null && recyclerGetAdapterMethod != null) {
+            Object adapter = invokeSafe(recyclerGetAdapterMethod, rv);
+            if (adapter != null) {
+                Object ds = resolveDataSourceFromAdapter(adapter);
+                if (ds != null) {
+                    ArtistSortState state = artistSortStatesByDataSource.get(ds);
+                    if (state != null) {
+                        return state;
+                    }
+                }
+            }
+        }
+        Object fragment = session.fragmentRef.get();
+        if (fragment != null && libFragFastScrollerField != null) {
+            Object fastScroller = AmppReflect.getFieldFast(libFragFastScrollerField, fragment);
+            if (fastScroller != null) {
+                Object ds = resolveDataSourceFromHolder(fastScroller, true);
+                if (ds != null) {
+                    return artistSortStatesByDataSource.get(ds);
+                }
+            }
+        }
+        return null;
+    }
+
+    private Object resolveDataSourceFromAdapter(Object adapter) {
+        return resolveDataSourceFromHolder(adapter, false);
+    }
+
+    private Object resolveDataSourceFromHolder(Object holder, boolean isFastScroller) {
+        if (holder == null || r9bBaseCls == null) {
+            return null;
+        }
+        Field cached = isFastScroller ? fastScrollerDataSourceField : adapterDataSourceField;
+        if (cached != null) {
+            Object val = AmppReflect.getFieldFast(cached, holder);
+            if (val != null && r9bBaseCls.isInstance(val)) {
+                return val;
+            }
+        }
+        Class<?> current = holder.getClass();
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object val = AmppReflect.getFieldFast(f, holder);
+                if (val != null && r9bBaseCls.isInstance(val)) {
+                    if (isFastScroller) {
+                        fastScrollerDataSourceField = f;
+                    } else {
+                        adapterDataSourceField = f;
+                    }
+                    return val;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private void notifyArtistAliasUpdated(
+            LibraryDetailsSession session,
+            String mediaId,
+            String rawArtist,
+            String rawTitle,
+            Object alias
+    ) {
+        if (session == null || session.destroyed || alias == null) {
+            return;
+        }
+        ArtistSortState state = findArtistSortStateForSession(session);
+        if (state == null || !state.active || !state.sortingEnabled) {
+            return;
+        }
+        String corrected = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+        if (isBlank(corrected)) {
+            corrected = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+        }
+        if (isBlank(corrected)) {
+            return;
+        }
+        corrected = corrected.trim();
+
+        String matchKey = normalizedArtistNameKey(!isBlank(rawArtist) ? rawArtist : rawTitle);
+        String[] disp = state.resolvedDisplayNames;
+        boolean updated = false;
+        for (int i = 0; i < state.itemCount; i++) {
+            boolean matchesId = isPositiveDigits(mediaId) && mediaId.equals(state.catalogIds[i]);
+            boolean matchesName = !matchKey.isEmpty() && matchKey.equals(normalizedArtistNameKey(state.rawNames[i]));
+            if (matchesId || matchesName) {
+                if (disp != null && i < disp.length && !corrected.equals(disp[i])) {
+                    disp[i] = corrected;
+                    updated = true;
+                }
+            }
+        }
+        if (updated) {
+            scheduleArtistResort(session, state, ARTIST_RESORT_DEBOUNCE_MS);
+        }
+    }
+
+    private void scheduleArtistResort(LibraryDetailsSession session, ArtistSortState state, long delayMs) {
+        if (state == null || !state.active) {
+            return;
+        }
+        if (!state.resortScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        getMainHandler().postDelayed(() -> {
+            state.resortScheduled.set(false);
+            try {
+                executeArtistResort(session, state);
+            } catch (Throwable err) {
+                context.log("executeArtistResort error", err);
+            }
+        }, delayMs);
+    }
+
+    private void executeArtistResort(LibraryDetailsSession session, ArtistSortState state) {
+        if (state == null || !state.active) {
+            return;
+        }
+        ScopeConfig cfg = configRef.get();
+        if (!cfg.optimizeArtistSorting) {
+            return;
+        }
+        if (session != null && (session.destroyed || session.scrollState != 0)) {
+            state.resortPending.set(true);
+            return;
+        }
+        BridgeHandles handles = bridgeHandles;
+        String[] newDisplayNames = new String[state.itemCount];
+        List<ArtistSectionSorter.ArtistEntry> entries = new ArrayList<>(state.itemCount);
+        for (int i = 0; i < state.itemCount; i++) {
+            String resolved = resolveArtistDisplayName(handles, cfg, state.catalogIds[i], state.rawNames[i]);
+            newDisplayNames[i] = resolved;
+            entries.add(new ArtistSectionSorter.ArtistEntry(i, state.rawNames[i], resolved));
+        }
+        ArtistSectionSorter.SortResult result = ArtistSectionSorter.sort(
+                entries,
+                ArtistSectionSorter.createDefaultBucketizer(Locale.getDefault()),
+                state.sortedToNative,
+                state.sectionSpecs
+        );
+        if (result.orderChanged) {
+            applySortedStateToDataSource(
+                    state, session, result.sortedToNative, result.sections, newDisplayNames, true);
+        } else {
+            state.resolvedDisplayNames = newDisplayNames;
+        }
+    }
+
+    private void applyArtistSortConfigChange(
+            ArtistSortState state,
+            List<LibraryDetailsSession> sessions,
+            boolean enabled
+    ) {
+        if (state == null || !state.active) {
+            return;
+        }
+        LibraryDetailsSession matchedSession = null;
+        if (sessions != null) {
+            for (LibraryDetailsSession s : sessions) {
+                if (s != null && !s.destroyed && findArtistSortStateForSession(s) == state) {
+                    matchedSession = s;
+                    break;
+                }
+            }
+        }
+        if (enabled) {
+            ScopeConfig cfg = configRef.get();
+            BridgeHandles handles = bridgeHandles;
+            String[] newDisplayNames = new String[state.itemCount];
+            List<ArtistSectionSorter.ArtistEntry> entries = new ArrayList<>(state.itemCount);
+            for (int i = 0; i < state.itemCount; i++) {
+                String resolved = resolveArtistDisplayName(handles, cfg, state.catalogIds[i], state.rawNames[i]);
+                newDisplayNames[i] = resolved;
+                entries.add(new ArtistSectionSorter.ArtistEntry(i, state.rawNames[i], resolved));
+            }
+            ArtistSectionSorter.SortResult result = ArtistSectionSorter.sort(
+                    entries,
+                    ArtistSectionSorter.createDefaultBucketizer(Locale.getDefault())
+            );
+            applySortedStateToDataSource(
+                    state, matchedSession, result.sortedToNative, result.sections, newDisplayNames, true);
+        } else {
+            int[] identity = new int[state.itemCount];
+            for (int i = 0; i < state.itemCount; i++) {
+                identity[i] = i;
+            }
+            applySortedStateToDataSource(
+                    state, matchedSession, identity, state.nativeSectionsSnapshot, state.rawNames.clone(), false);
+        }
+    }
+
+    private void applySortedStateToDataSource(
+            ArtistSortState state,
+            LibraryDetailsSession session,
+            int[] newOrder,
+            List<ArtistSectionSorter.SectionSpec> newSpecs,
+            String[] newDisplayNames,
+            boolean sortingEnabled
+    ) {
+        Vector<Object> newSections = buildLkbiVector(newSpecs);
+        if (newSections == null || newSections.isEmpty()) {
+            return;
+        }
+        state.resolvedDisplayNames = newDisplayNames;
+        state.sortedToNative = newOrder;
+        state.sectionSpecs = newSpecs;
+        state.sectionsVector = newSections;
+        state.sortingEnabled = sortingEnabled;
+
+        Object ds = state.dataSourceRef != null ? state.dataSourceRef.get() : null;
+        if (ds != null) {
+            resolveSectionedDataSourceMeta(ds, newSections, state.itemCount);
+            try {
+                if (r9bHeaderMapField != null) {
+                    Object mapObj = r9bHeaderMapField.get(ds);
+                    if (mapObj instanceof Map<?, ?>) {
+                        ((Map<?, ?>) mapObj).clear();
+                    }
+                }
+                if (r9bBuildSectionHeadersMethod != null) {
+                    Object builtPositions = r9bBuildSectionHeadersMethod.invoke(ds, newSections);
+                    if (builtPositions instanceof List<?> && r9bHeaderPositionsField != null) {
+                        r9bHeaderPositionsField.set(ds, builtPositions);
+                    }
+                }
+                if (r9bSectionCountField != null) {
+                    r9bSectionCountField.setInt(ds, newSections.size());
+                }
+                Field[] lruFields = r9bLruCacheFields;
+                Method[] lruClears = r9bLruClearMethods;
+                if (lruFields != null && lruClears != null) {
+                    for (int i = 0; i < lruFields.length && i < lruClears.length; i++) {
+                        Object cache = lruFields[i].get(ds);
+                        if (cache != null) {
+                            invokeSafe(lruClears[i], cache);
+                        }
+                    }
+                }
+            } catch (Throwable err) {
+                context.log("artist sort update dataSource error", err);
+            }
+        }
+
+        if (session != null && !session.destroyed) {
+            Object fragment = session.fragmentRef.get();
+            if (fragment != null && libFragFastScrollerField != null && fastScrollerSetSectionsDataMethod != null) {
+                Object scroller = AmppReflect.getFieldFast(libFragFastScrollerField, fragment);
+                if (scroller != null) {
+                    invokeSafe(fastScrollerSetSectionsDataMethod, scroller, new Vector<>(newSections));
+                }
+            }
+            fallbackNotifyLibraryFragment(session, session.recyclerViewRef.get());
+        }
+    }
+
+    static String normalizedArtistNameKey(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+    }
+
+    private static int invokeInt(Method m, Object target, int fallback) {
+        Object res = invokeSafe(m, target);
+        return res instanceof Integer ? ((Integer) res).intValue() : fallback;
     }
 
     // -------------------------------------------------------------------------
@@ -4526,12 +6814,15 @@ final class TitleScopeHooks {
         final Field snapshotArtistField;
         final Field snapshotAlbumField;
 
+        final Object catalogResolver;
+        final Method catalogCachedArtistRegionMethod;
         final Object priorityActivePage;
         final Object priorityVisible;
         final Object modeOriginalFirst;
         final Object kindSong;
         final Object kindAlbum;
         final Object localizedEntityAlbum;
+        final Object localizedEntityArtist;
 
         private BridgeHandles(
                 Object resolutionCoordinator,
@@ -4582,12 +6873,15 @@ final class TitleScopeHooks {
                 Field snapshotNameField,
                 Field snapshotArtistField,
                 Field snapshotAlbumField,
+                Object catalogResolver,
+                Method catalogCachedArtistRegionMethod,
                 Object priorityActivePage,
                 Object priorityVisible,
                 Object modeOriginalFirst,
                 Object kindSong,
                 Object kindAlbum,
-                Object localizedEntityAlbum
+                Object localizedEntityAlbum,
+                Object localizedEntityArtist
         ) {
             this.resolutionCoordinator = resolutionCoordinator;
             this.mediaApiMetadataCoordinator = mediaApiMetadataCoordinator;
@@ -4637,12 +6931,15 @@ final class TitleScopeHooks {
             this.snapshotNameField = snapshotNameField;
             this.snapshotArtistField = snapshotArtistField;
             this.snapshotAlbumField = snapshotAlbumField;
+            this.catalogResolver = catalogResolver;
+            this.catalogCachedArtistRegionMethod = catalogCachedArtistRegionMethod;
             this.priorityActivePage = priorityActivePage;
             this.priorityVisible = priorityVisible;
             this.modeOriginalFirst = modeOriginalFirst;
             this.kindSong = kindSong;
             this.kindAlbum = kindAlbum;
             this.localizedEntityAlbum = localizedEntityAlbum;
+            this.localizedEntityArtist = localizedEntityArtist;
         }
 
         static BridgeHandles create(Object bridge, PluginContext context) {
@@ -4803,12 +7100,17 @@ final class TitleScopeHooks {
                         snapNameF,
                         snapArtistF,
                         snapAlbumF,
+                        resolverObj,
+                        resolverObj != null
+                                ? AmppReflect.findMethodInHierarchy(resolverObj.getClass(), "cachedOriginalArtistRegion", 1)
+                                : null,
                         AmppReflect.enumConstant(prioCls, "ACTIVE_PAGE"),
                         AmppReflect.enumConstant(prioCls, "VISIBLE"),
                         AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST"),
                         AmppReflect.enumConstant(kindCls, "SONG"),
                         AmppReflect.enumConstant(kindCls, "ALBUM"),
-                        AmppReflect.enumConstant(entityTypeCls, "ALBUM")
+                        AmppReflect.enumConstant(entityTypeCls, "ALBUM"),
+                        AmppReflect.enumConstant(entityTypeCls, "ARTIST")
                 );
             } catch (Throwable err) {
                 context.log("Failed to create BridgeHandles", err);
@@ -5044,9 +7346,107 @@ final class TitleScopeHooks {
             invokeSafe(resRememberLangMethod, resolutionCoordinator, mediaId, language);
         }
 
+        Object cachedOriginalEntityInMemory(String entityPrefix, String mediaId) {
+            if (persistentOriginalCache == null
+                    || originalCacheCachedMethod == null
+                    || isBlank(entityPrefix)
+                    || !isPositiveDigits(mediaId)) {
+                return null;
+            }
+            return invokeSafe(
+                    originalCacheCachedMethod,
+                    persistentOriginalCache,
+                    "V2:" + entityPrefix.trim() + ":" + mediaId.trim()
+            );
+        }
+
+        String lookupKnownOriginalLanguage(String artistId, String rawArtist) {
+            List<String> keys = new ArrayList<>(3);
+            String trimmedId = isPositiveDigits(artistId) ? artistId.trim() : null;
+            if (trimmedId != null) {
+                keys.add("id:" + trimmedId);
+            }
+            String normName = normalizedArtistNameKey(rawArtist);
+            if (!normName.isEmpty()) {
+                keys.add("name:" + normName);
+            }
+            if (keys.isEmpty()) {
+                return null;
+            }
+            if (storeOriginalLanguageMap != null) {
+                for (String key : keys) {
+                    Object val = storeOriginalLanguageMap.get(key);
+                    if (val instanceof String && !isBlank((String) val)) {
+                        return ((String) val).trim();
+                    }
+                }
+                if (trimmedId != null) {
+                    Object rawVal = storeOriginalLanguageMap.get(trimmedId);
+                    if (rawVal instanceof String && !isBlank((String) rawVal)) {
+                        return ((String) rawVal).trim();
+                    }
+                }
+            }
+            if (catalogResolver != null && catalogCachedArtistRegionMethod != null) {
+                Object res = invokeSafe(catalogCachedArtistRegionMethod, catalogResolver, keys);
+                if (res instanceof String && !isBlank((String) res)) {
+                    return ((String) res).trim();
+                }
+            }
+            return null;
+        }
+
+        Object lookupSharedOriginalArtistAlias(String artistId, String rawArtist) {
+            String trimmedId = isPositiveDigits(artistId) ? artistId.trim() : null;
+            String normName = normalizedArtistNameKey(rawArtist);
+            if (storeSharedOriginalArtistMap != null) {
+                if (trimmedId != null) {
+                    Object byRaw = storeSharedOriginalArtistMap.get(trimmedId);
+                    if (byRaw != null) {
+                        return byRaw;
+                    }
+                    Object byKey = storeSharedOriginalArtistMap.get("id:" + trimmedId);
+                    if (byKey != null) {
+                        return byKey;
+                    }
+                }
+                if (!normName.isEmpty()) {
+                    Object byName = storeSharedOriginalArtistMap.get("name:" + normName);
+                    if (byName != null) {
+                        return byName;
+                    }
+                }
+            }
+            if (trimmedId != null) {
+                if (storeOriginalArtistMap != null) {
+                    Object byArtist = storeOriginalArtistMap.get(trimmedId);
+                    if (byArtist != null) {
+                        return byArtist;
+                    }
+                }
+                if (storeOriginalMetadataMap != null) {
+                    Object byMeta = storeOriginalMetadataMap.get(trimmedId);
+                    if (byMeta != null) {
+                        return byMeta;
+                    }
+                }
+            }
+            return null;
+        }
+
         boolean resolveOriginalEntityForInApp(String mediaId, String language, boolean preBind, Object priority) {
+            return resolveOriginalEntityForInApp(mediaId, localizedEntityAlbum, language, preBind, priority);
+        }
+
+        boolean resolveOriginalEntityForInApp(
+                String mediaId,
+                Object entityType,
+                String language,
+                boolean preBind,
+                Object priority
+        ) {
             if (resResolveOriginalEntityMethod == null
-                    || localizedEntityAlbum == null
+                    || entityType == null
                     || mediaId == null
                     || language == null
                     || priority == null) {
@@ -5056,7 +7456,7 @@ final class TitleScopeHooks {
                     resResolveOriginalEntityMethod,
                     resolutionCoordinator,
                     mediaId,
-                    localizedEntityAlbum,
+                    entityType,
                     language,
                     preBind,
                     priority

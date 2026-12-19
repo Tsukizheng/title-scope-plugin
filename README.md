@@ -4,7 +4,7 @@
 
 ---
 
-## 核心功能（截至 v1.3.0）
+## 核心功能（截至 v1.4.0）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -13,14 +13,18 @@
 2. **触发条件与缓存过滤**
    * **仅修正罗马音 / 拉丁标题**：当原账号下标题已包含假名、汉字或谚文时跳过原地区查询，仅处理纯拉丁转写标题（对于开启 `en-US` 还原且无中日韩流派的欧美翻译内容仍会自动放行）。
    * **过滤已缓存的非白名单结果**：启动及配置变更时自动清理内存中的非白名单语言条目，并拦截 `isAcceptableOriginalAlias`，防止 SQLite 中此前缓存的韩语等非白名单别名继续显示。
-3. **专辑页（`collection2` Compose 专辑页）自动修正与在线详情保留**
+3. **专辑页（`collection2` Compose 专辑页）曲目与底部推荐区块自动修正**
    * 监听 `BaseCollectionViewModel.setData` 与 `apply` 回调，点进专辑页后自动按 `ORIGINAL_FIRST` 触发曲目解析，并在曲目或流派/ISRC 确认语言后联动修正专辑头标题与艺人。
+   * **底部区块自动修正**：适配 `MediaEntity.getViews()` 下的 `more-by-artist`、`you-might-also-like`、`other-versions`、`appears-on`、`related-videos`、`video-extras`、`audio-extras` 区块；同艺人区块继承当前专辑原地区语言，跨艺人推荐仅在命中已知艺人地区、显式 CJK/亚洲流派或欧美中文译名特征时触发解析，并同步更新“更多作品”区块标题。通过版本化列表刷新 `AlbumViewModel.getSortedViews()` 的 `MutableStateFlow`，避免无闪烁 Compose 合并吞掉更新。
    * **不中断在线目录流**：通过 `BaseCollectionViewModel.refreshState()` 轻量刷新曲目显示状态，不重置 `loadTrigger`，确保已添加到资料库的专辑在首次与多次进入时均完整加载并保留在线目录区块（专辑简介、Apple 数字母带、发行日期、版权信息、“显示完整专辑”与“音乐视频”）。
    * **跨版本 ID 别名桥接（`formerIds` / 曲目槽位继承）**：当资料库本地曲目（如早期发行 ID）与在线目录曲目（新版目录 ID）合并，或点击“显示完整专辑”触发目录曲目重新加载时，同步预填并持久化桥接原名别名与 `lookupIds`，避免已入库曲目停留在罗马音或回退。
-4. **资料库-歌曲（含已下载歌曲）列表页自动修正**
-   * 监听 `LibraryDetailsPageFragment` 页面可见及 `SafeRecyclerView` 滚动/布局防抖事件（仅扫描当前屏幕可见子项，不挂载任何高频 getter Hook，保证列表 60fps 流畅滚动）。
-   * 自动过滤本地 `persistentId` 干扰并提取目录 ID，以 `VISIBLE + ORIGINAL_FIRST` 触发解析，通过 `ViewDataBinding` 即时重绑刷新行标题。
-5. **搜索修正后的资料库名称（反查合并）**
+4. **资料库列表与“最近添加”页面自动修正**
+   * 统一覆盖 `LibraryDetailsPageFragment`（歌曲/专辑/艺人等）、`LibraryRecentlyAddedFragment`（资料库 → 最近添加）与 `LibraryFragment`（资料库主页最近添加网格），监听页面可见及 `SafeRecyclerView` 滚动/布局防抖事件（仅扫描当前屏幕可见子项，不挂载高频 getter Hook）。
+   * 支持 `getCloudId()` 目录 ID 提取、过滤本地 `persistentId` 干扰，并在缺少艺人语言缓存时按专辑流派与启发式规则直接发起专辑原地区解析，通过 `ViewDataBinding` 即时重绑刷新行标题。
+5. **资料库-艺人页按修正后艺人名重新排序与分组**
+   * 基于 Android ICU `AlphabeticIndex` 与 `Collator` 按当前系统区域动态重排与分桶（如中文环境下 `Utada` → `宇多田ヒカル` 自动由 `U` 组移至 `Y` 组；纯假名与数字按原生习惯归入 `#` 组；日语环境下按五十音序），并同步刷新内联分组标题与右侧 `FastScroller` 快速索引栏。
+   * 仅在列表空闲且防抖后执行增量重排，并通过结构化反射自动适配宿主数据源与分组模型，不依赖任何硬编码混淆类名；同时提供独立开关 `optimizeArtistSorting`（默认开启），关闭时自动恢复原生排序与分组。
+6. **搜索修正后的资料库名称（反查合并）**
    * 持久化维护本地资料库 `raw <-> alias` 映射索引（`LibrarySearchIndex`）。
    * 在搜索页“资料库”与本地资料库筛选中输入**修正后的**日语原名、英文原名、艺人或专辑名时，自动反查对应的原账号名称并发起额外原生检索（`SVMediaLibraryNative.searchForPattern` / `MediaApiSearchSessionImpl`），合并去重后正常显示修正结果。
 
@@ -32,7 +36,7 @@
 
 * **原地区修正语言范围**：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`
 * **触发条件与缓存过滤**：`仅修正罗马音 / 拉丁标题`、`过滤已缓存的非白名单结果`
-* **页面自动修正优化**：`优化原地区模式下专辑页自动修正`、`优化资料库歌曲列表自动修正`、`支持搜索修正后的资料库名称`
+* **页面自动修正优化**：`优化原地区模式下专辑页自动修正`、`优化资料库列表与最近添加自动修正`、`按修正后艺人名重新排序与分组`、`支持搜索修正后的资料库名称`
 
 页面底部会实时显示宿主版本（含 SDK 版本）、桥接状态、各类 Hook 挂载数量，以及拦截次数、专辑/资料库触发次数与搜索索引统计。
 
@@ -74,9 +78,10 @@
   * `AppleInternalCatalogResolver$Companion`：`storefrontForOriginalLanguage`、`isAcceptableOriginalAlias`、`languageTagsForOriginalMetadata`、`isConfidentOriginalSongAlias`（语言白名单、缓存过滤与欧美英文置信判定）
   * `AppleOriginalMetadataPolicy`：`shouldProbeCjkOriginalMetadata`（纯拉丁/罗马音标题与欧美候选过滤）
   * `AppleLibrarySurfaceHooks` / `AppleInAppMetadataResolutionCoordinator` / `AppleInAppMetadataRegistrationCoordinator`：一次性自关闭 `observe`，仅用于捕获 `HleMetadataSurfaceBridge`
-  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`：只读 `observe`，驱动专辑页与资料库列表的增量重绘并记录搜索索引
-  * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接与在线目录完整保留）
-  * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment`：`onResume` / `onDestroyView`（资料库列表可见行防抖扫描与 `ViewDataBinding` 重绑）
+  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`：只读 `observe`，驱动专辑页、底部区块与资料库列表的增量重绘，通知艺人动态重排并记录搜索索引
+  * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel` / `AlbumViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()` / `getSortedViews()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接、底部推荐区块修正与在线目录完整保留）
+  * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment` / `LibraryRecentlyAddedFragment` / `LibraryFragment`：`onResume` / `onDestroyView`（资料库主页、最近添加及列表可见行防抖扫描、`getCloudId()` 目录 ID 提取与 `ViewDataBinding` 重绑）
+  * `com.apple.android.music.library.LibraryDetailsViewModel`：结构化 Hook `createDataSource` 与底层分组/条目数据源（零硬编码混淆类名），按修正后艺人名动态重排并同步更新内联分组头与 `FastScroller`
   * `SVMediaLibrary$SVMediaLibraryNative.searchForPattern` 与 `MediaApiSearchSessionImpl$Companion.transformSearchResultsToMediaApi`（资料库修正名称反查与结果合并）
 * 所有回调均具备 `try/catch` 隔离与空安全降级处理；核心策略 Hook 全部缺失时将抛出 `PluginUnsupportedException`，在部分仅匹配 `7.1.0-1635` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。
 
@@ -84,6 +89,7 @@
 
 ## 版本更新记录
 
+* **v1.4.0**：适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）**，新增三项核心增强：① **资料库“最近添加”与资料库主页最近添加网格自动修正**（支持 `getCloudId()` 目录 ID 提取与专辑流派原地区直查）；② **专辑页底部区块自动修正**（覆盖 `more-by-artist`、`you-might-also-like`、`other-versions`、`appears-on`、`related-videos`、`video-extras`、`audio-extras`，同步更新“更多作品”标题并通过版本化 `sortedViews` 触发 Compose 刷新）；③ **资料库-艺人页按修正后艺人名重新排序与首字母分组**（基于 ICU `AlphabeticIndex` / `Collator` 与结构化数据源适配，联动更新分组头与右侧 `FastScroller` 索引栏，新增 `optimizeArtistSorting` 开关）。
 * **v1.3.0**：升级至 **AM++ SDK v2**（`formatVersion: 2`、`apiVersion: 2`，需配合 AM++ v1.7.4+ 使用），适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版）**。将 5 个低频策略 Hook 迁移至 SDK v2 链式拦截（`PluginHooks.intercept`，`PRIORITY_HIGH`，严格遵循单次 `proceed()` 与异常透传）；核心目标缺失时主动抛出 `PluginUnsupportedException`；修复 `AmppReflect` 误匹配 Kotlin `$lambda$` 辅助方法的问题；适配 `AppleMusicProviderRuntime.getMainHandler()` 与 `LibraryDetailsPageFragment` 字段类型查找；优化设置页在平板侧边导航栏与分屏窗口下的自适应宽度测量，并在运行状态中显示 SDK 版本。
 * **v1.2.11**：重构插件设置页面 UI 以完整匹配 AM++ 本体 Miuix（HyperOS）设计风格：支持透明背景无缝继承宿主 `MiuixTheme.colorScheme.surface` 浅/深色主题，采用 16dp 圆角 `Card` 分组卡片、Miuix `SmallTitle` 章节标题、全行水波纹按压反馈、自定义 HyperOS 风格平滑动画开关，以及结构化“运行状态”诊断卡片。
 * **v1.2.10**：修复已入库专辑点击“显示完整专辑”后已入库曲目未自动修正（需点击播放才修正）的问题：防止资料库预写入/同步预应用将已修正标题污染至 AM++ `accountMetadataValues` 而触发原地区查询自拦截，补齐 `librarySurfaceHooks.entityMediaId` / `attributeBindingMediaId` 跨 ID 关联与 `AppleOriginalMetadataCache` 内存缓存命中，增加过期异步发射过滤与已修正槽位安全继承。
