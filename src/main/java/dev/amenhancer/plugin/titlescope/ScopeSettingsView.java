@@ -247,6 +247,16 @@ final class ScopeSettingsView {
         addSwitchRow(
                 uiContext,
                 filterCard,
+                "还原日语中文译名",
+                "仅修正罗马音开启时，对确认为日语来源的中文译名（ISRC 为 JP、艺人/专辑含假名、已知日语艺人或日语流派）仍还原为日文原名，不影响华语歌曲",
+                configRef.get().restoreJapaneseHanTitles,
+                palette,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withRestoreJapaneseHanTitles(checked))
+        );
+        addDivider(uiContext, filterCard, palette.divider);
+        addSwitchRow(
+                uiContext,
+                filterCard,
                 "过滤已缓存的非白名单结果",
                 "开启后，即使 SQLite 中已有之前缓存的韩语/其他语言别名也不会显示",
                 configRef.get().filterCachedAliases,

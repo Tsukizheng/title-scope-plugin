@@ -32,6 +32,7 @@ public final class ScopeConfig {
     public final boolean optimizeLibrarySongs;
     public final boolean optimizeLibrarySearch;
     public final boolean optimizeArtistSorting;
+    public final boolean restoreJapaneseHanTitles;
 
     private static final Set<String> WESTERN_ISRC_COUNTRIES;
     private static final String[] CJK_OR_ASIAN_GENRE_MARKERS = new String[]{
@@ -78,6 +79,7 @@ public final class ScopeConfig {
                 optimizeAlbumPage,
                 optimizeLibrarySongs,
                 true,
+                true,
                 true
         );
     }
@@ -105,6 +107,7 @@ public final class ScopeConfig {
                 optimizeAlbumPage,
                 optimizeLibrarySongs,
                 optimizeLibrarySearch,
+                true,
                 true
         );
     }
@@ -122,6 +125,36 @@ public final class ScopeConfig {
             boolean optimizeLibrarySearch,
             boolean optimizeArtistSorting
     ) {
+        this(
+                allowJapanese,
+                allowKorean,
+                allowChinese,
+                allowEnglish,
+                allowOtherNonLatin,
+                romajiOnly,
+                filterCachedAliases,
+                optimizeAlbumPage,
+                optimizeLibrarySongs,
+                optimizeLibrarySearch,
+                optimizeArtistSorting,
+                true
+        );
+    }
+
+    public ScopeConfig(
+            boolean allowJapanese,
+            boolean allowKorean,
+            boolean allowChinese,
+            boolean allowEnglish,
+            boolean allowOtherNonLatin,
+            boolean romajiOnly,
+            boolean filterCachedAliases,
+            boolean optimizeAlbumPage,
+            boolean optimizeLibrarySongs,
+            boolean optimizeLibrarySearch,
+            boolean optimizeArtistSorting,
+            boolean restoreJapaneseHanTitles
+    ) {
         this.allowJapanese = allowJapanese;
         this.allowKorean = allowKorean;
         this.allowChinese = allowChinese;
@@ -133,54 +166,59 @@ public final class ScopeConfig {
         this.optimizeLibrarySongs = optimizeLibrarySongs;
         this.optimizeLibrarySearch = optimizeLibrarySearch;
         this.optimizeArtistSorting = optimizeArtistSorting;
+        this.restoreJapaneseHanTitles = restoreJapaneseHanTitles;
     }
 
     public static ScopeConfig defaults() {
-        return new ScopeConfig(true, false, false, true, false, true, true, true, true, true, true);
+        return new ScopeConfig(true, false, false, true, false, true, true, true, true, true, true, true);
     }
 
     public ScopeConfig withAllowJapanese(boolean value) {
-        return new ScopeConfig(value, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(value, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withAllowKorean(boolean value) {
-        return new ScopeConfig(allowJapanese, value, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, value, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withAllowChinese(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, value, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, value, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withAllowEnglish(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, value, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withAllowOtherNonLatin(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, value, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, value, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withRomajiOnly(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, value, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withFilterCachedAliases(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, value, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withOptimizeAlbumPage(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, value, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, value, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withOptimizeLibrarySongs(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, value, optimizeLibrarySearch, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, value, optimizeLibrarySearch, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withOptimizeLibrarySearch(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, value, optimizeArtistSorting);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, value, optimizeArtistSorting, restoreJapaneseHanTitles);
     }
 
     public ScopeConfig withOptimizeArtistSorting(boolean value) {
-        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, value);
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, value, restoreJapaneseHanTitles);
+    }
+
+    public ScopeConfig withRestoreJapaneseHanTitles(boolean value) {
+        return new ScopeConfig(allowJapanese, allowKorean, allowChinese, allowEnglish, allowOtherNonLatin, romajiOnly, filterCachedAliases, optimizeAlbumPage, optimizeLibrarySongs, optimizeLibrarySearch, optimizeArtistSorting, value);
     }
 
     /**
@@ -256,6 +294,33 @@ public final class ScopeConfig {
         }
         String norm = rawLanguage.trim().toLowerCase(Locale.ROOT);
         return norm.equals("en") || norm.startsWith("en-");
+    }
+
+    public static boolean isJapaneseLanguage(String rawLanguage) {
+        if (rawLanguage == null) {
+            return false;
+        }
+        String norm = rawLanguage.trim().toLowerCase(Locale.ROOT);
+        return norm.equals("ja") || norm.startsWith("ja-");
+    }
+
+    public static boolean isJapaneseIsrc(String isrc) {
+        if (isrc == null) {
+            return false;
+        }
+        String trimmed = isrc.trim();
+        return trimmed.length() >= 2 && trimmed.substring(0, 2).equalsIgnoreCase("JP");
+    }
+
+    public static boolean isJapaneseGenre(String genre) {
+        if (genre == null) {
+            return false;
+        }
+        String norm = genre.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty()) {
+            return false;
+        }
+        return containsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku");
     }
 
     public static boolean containsLatinLetter(String text) {
@@ -438,6 +503,29 @@ public final class ScopeConfig {
         return genre != null && !genre.trim().isEmpty();
     }
 
+    /**
+     * Checks whether a Han-only (no Kana) title should bypass {@link #romajiOnly} so
+     * Chinese-localized Japanese track titles (e.g. "停表错觉", "那个夏天") can be restored
+     * to original Japanese without touching ordinary Chinese songs.
+     */
+    public boolean shouldProbeJapaneseHanCandidate(
+            String title,
+            String artist,
+            String genre,
+            boolean isJapaneseContext
+    ) {
+        if (!allowJapanese || !restoreJapaneseHanTitles) {
+            return false;
+        }
+        if (containsHangul(title) || containsHangul(artist)) {
+            return false;
+        }
+        if (!containsHan(title) || containsKana(title)) {
+            return false;
+        }
+        return isJapaneseContext || containsKana(artist) || isJapaneseGenre(genre);
+    }
+
     public String inferOriginalLanguage(Collection<String> genres, Collection<String> isrcs) {
         boolean anyAsianGenre = false;
         if (genres != null) {
@@ -502,6 +590,12 @@ public final class ScopeConfig {
         String byGenre = inferOriginalLanguage(genres, null);
         if (byGenre != null) {
             return byGenre;
+        }
+        if (allowJapanese
+                && !containsHangul(title)
+                && !containsHangul(artist)
+                && (containsKana(title) || containsKana(artist))) {
+            return "ja-JP";
         }
         if (genres != null) {
             for (String g : genres) {
@@ -616,6 +710,7 @@ public final class ScopeConfig {
             json.put("optimizeLibrarySongs", optimizeLibrarySongs);
             json.put("optimizeLibrarySearch", optimizeLibrarySearch);
             json.put("optimizeArtistSorting", optimizeArtistSorting);
+            json.put("restoreJapaneseHanTitles", restoreJapaneseHanTitles);
         } catch (Exception ignored) {
         }
         return json;
@@ -637,7 +732,8 @@ public final class ScopeConfig {
                 json.optBoolean("optimizeAlbumPage", def.optimizeAlbumPage),
                 json.optBoolean("optimizeLibrarySongs", def.optimizeLibrarySongs),
                 json.optBoolean("optimizeLibrarySearch", def.optimizeLibrarySearch),
-                json.optBoolean("optimizeArtistSorting", def.optimizeArtistSorting)
+                json.optBoolean("optimizeArtistSorting", def.optimizeArtistSorting),
+                json.optBoolean("restoreJapaneseHanTitles", def.restoreJapaneseHanTitles)
         );
     }
 

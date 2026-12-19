@@ -48,6 +48,7 @@ public final class TitleScopePlugin extends AmppPlugin {
                             + ", zh=" + cfg.allowChinese
                             + ", en=" + cfg.allowEnglish
                             + ", romajiOnly=" + cfg.romajiOnly
+                            + ", restoreJaHan=" + cfg.restoreJapaneseHanTitles
                             + ", optimizeAlbum=" + cfg.optimizeAlbumPage + ")",
                     null
             );
