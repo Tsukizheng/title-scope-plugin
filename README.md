@@ -83,6 +83,7 @@
   * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment` / `LibraryRecentlyAddedFragment` / `LibraryFragment`：`onResume` / `onDestroyView`（资料库主页、最近添加及列表可见行防抖扫描、`getCloudId()` 目录 ID 提取、异步 SQLite 缓存恢复与 `ViewDataBinding` 重绑）
   * `com.apple.android.music.library2.LibraryMainContentEpoxyController` / `Typed5EpoxyController`：只读观察 `buildModels(5)`，针对资料库主页最近添加网格预应用内存缓存、异步恢复 SQLite（`V2:ALBUM:` / `V2:ARTIST:`）与触发原地区解析，并通过 `setData(5)` 安全触发 Epoxy 局部重建
   * `com.apple.android.music.library3.LibraryComposeContentFragment`：只读观察 `PageContent(2)`，绕过宿主 `MAX_VISIBLE_RESOLUTION_IDS = 12` 的冷启动截断限制，对“最近添加”全量可见及待滚动项执行内存缓存预填、异步 SQLite 恢复（`V2:ALBUM:` / `V2:ARTIST:`）与流派原地区解析，并通过 AM++ `refreshComposeStates` 触发 Compose 网格局部刷新
+  * `com.apple.android.music.profiles2.GenericProfileViewModel` / `BaseProfileEpoxyController` / `com.apple.android.music.room2.PathRoomViewModel`：只读观察 `setUiState(1)`、`onCleared()`、`buildModels(3)` 与 `prepareEntities(1)`，递归遍历 `canvas` 嵌套区块与扁平 `views`/`relationships`，覆盖艺人页热门歌曲、专辑、单曲/EP、现场、合辑、精选、音乐视频与相似艺人，以及“查看全部”列表页；通过同艺人原地区语言联动与 AM++ `publishPresentation` / `refreshComposeProfiles` 实现原地无闪烁刷新
   * `com.apple.android.music.library.LibraryDetailsViewModel`：结构化 Hook `createDataSource` 与底层分组/条目数据源（零硬编码混淆类名），按修正后艺人名动态重排并同步更新内联分组头与 `FastScroller`
   * `SVMediaLibrary$SVMediaLibraryNative.searchForPattern` 与 `MediaApiSearchSessionImpl$Companion.transformSearchResultsToMediaApi`（资料库修正名称反查与结果合并）
 * 所有回调均具备 `try/catch` 隔离与空安全降级处理；核心策略 Hook 全部缺失时将抛出 `PluginUnsupportedException`，在部分仅匹配 `7.1.0-1635` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。
