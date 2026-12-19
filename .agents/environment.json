@@ -1,0 +1,3 @@
+{
+  "install": "sh ./gradlew pluginZip --no-daemon && test -f build/dist/title-scope-plugin.zip"
+}
