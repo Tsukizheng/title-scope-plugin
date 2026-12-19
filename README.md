@@ -1,10 +1,10 @@
 # 歌曲名修正优化（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
 
-针对 **AM++ v1.7.3（Apple Music 7.1.0-1629 嵌入版）** 编写的 AM++ SDK v1 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
+针对 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）** 编写的 AM++ SDK v2 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
 
 ---
 
-## 核心功能（截至 v1.2.11）
+## 核心功能（截至 v1.3.0）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -34,7 +34,7 @@
 * **触发条件与缓存过滤**：`仅修正罗马音 / 拉丁标题`、`过滤已缓存的非白名单结果`
 * **页面自动修正优化**：`优化原地区模式下专辑页自动修正`、`优化资料库歌曲列表自动修正`、`支持搜索修正后的资料库名称`
 
-页面底部会实时显示宿主版本、桥接状态、各类 Hook 挂载数量，以及拦截次数、专辑/资料库触发次数与搜索索引统计。
+页面底部会实时显示宿主版本（含 SDK 版本）、桥接状态、各类 Hook 挂载数量，以及拦截次数、专辑/资料库触发次数与搜索索引统计。
 
 ---
 
@@ -70,7 +70,7 @@
 
 ## 原理与兼容说明
 
-* 采用 **低频边界 Hook / 只读观察 + 原生视图防抖扫描** 架构（不 Hook 高频 UI getter，不阻断 AM++ 内部状态机）：
+* 基于 **AM++ SDK v2**（`formatVersion: 2`, `apiVersion: 2`），采用 **低频边界链式拦截（`PluginHooks.intercept`、`PRIORITY_HIGH`）/ 只读观察（`observe`）+ 原生视图防抖扫描** 架构（不 Hook 高频 UI getter，不阻断 AM++ 内部状态机，且下游异常原样传播）：
   * `AppleInternalCatalogResolver$Companion`：`storefrontForOriginalLanguage`、`isAcceptableOriginalAlias`、`languageTagsForOriginalMetadata`、`isConfidentOriginalSongAlias`（语言白名单、缓存过滤与欧美英文置信判定）
   * `AppleOriginalMetadataPolicy`：`shouldProbeCjkOriginalMetadata`（纯拉丁/罗马音标题与欧美候选过滤）
   * `AppleLibrarySurfaceHooks` / `AppleInAppMetadataResolutionCoordinator` / `AppleInAppMetadataRegistrationCoordinator`：一次性自关闭 `observe`，仅用于捕获 `HleMetadataSurfaceBridge`
@@ -78,12 +78,13 @@
   * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接与在线目录完整保留）
   * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment`：`onResume` / `onDestroyView`（资料库列表可见行防抖扫描与 `ViewDataBinding` 重绑）
   * `SVMediaLibrary$SVMediaLibraryNative.searchForPattern` 与 `MediaApiSearchSessionImpl$Companion.transformSearchResultsToMediaApi`（资料库修正名称反查与结果合并）
-* 所有回调均具备 `try/catch` 隔离与空安全降级处理；在部分仅匹配 `7.1.0-1629` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。
+* 所有回调均具备 `try/catch` 隔离与空安全降级处理；核心策略 Hook 全部缺失时将抛出 `PluginUnsupportedException`，在部分仅匹配 `7.1.0-1635` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。
 
 ---
 
 ## 版本更新记录
 
+* **v1.3.0**：升级至 **AM++ SDK v2**（`formatVersion: 2`、`apiVersion: 2`，需配合 AM++ v1.7.4+ 使用），适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版）**。将 5 个低频策略 Hook 迁移至 SDK v2 链式拦截（`PluginHooks.intercept`，`PRIORITY_HIGH`，严格遵循单次 `proceed()` 与异常透传）；核心目标缺失时主动抛出 `PluginUnsupportedException`；修复 `AmppReflect` 误匹配 Kotlin `$lambda$` 辅助方法的问题；适配 `AppleMusicProviderRuntime.getMainHandler()` 与 `LibraryDetailsPageFragment` 字段类型查找；优化设置页在平板侧边导航栏与分屏窗口下的自适应宽度测量，并在运行状态中显示 SDK 版本。
 * **v1.2.11**：重构插件设置页面 UI 以完整匹配 AM++ 本体 Miuix（HyperOS）设计风格：支持透明背景无缝继承宿主 `MiuixTheme.colorScheme.surface` 浅/深色主题，采用 16dp 圆角 `Card` 分组卡片、Miuix `SmallTitle` 章节标题、全行水波纹按压反馈、自定义 HyperOS 风格平滑动画开关，以及结构化“运行状态”诊断卡片。
 * **v1.2.10**：修复已入库专辑点击“显示完整专辑”后已入库曲目未自动修正（需点击播放才修正）的问题：防止资料库预写入/同步预应用将已修正标题污染至 AM++ `accountMetadataValues` 而触发原地区查询自拦截，补齐 `librarySurfaceHooks.entityMediaId` / `attributeBindingMediaId` 跨 ID 关联与 `AppleOriginalMetadataCache` 内存缓存命中，增加过期异步发射过滤与已修正槽位安全继承。
 * **v1.2.9**：修复已入库专辑首次进入缺少“显示完整专辑”/音乐视频等在线目录区块的问题（改用 `BaseCollectionViewModel.refreshState()`，避免中断 `loadDataFromRepo()`）；修复二次进入专辑时因资料库与目录曲目 ID 切换（`formerIds`）导致曲名回退为罗马音的问题。

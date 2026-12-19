@@ -4,7 +4,7 @@ plugins {
     java
 }
 
-val sdk = providers.gradleProperty("amppSdk").orElse("lib/ampp-plugin-api-v1.jar")
+val sdk = providers.gradleProperty("amppSdk").orElse("lib/ampp-plugin-api-v2.jar")
 
 fun resolveAndroidSdkDir(): File {
     val configured = providers.gradleProperty("androidSdk")

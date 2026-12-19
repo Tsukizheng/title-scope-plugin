@@ -6,6 +6,7 @@ import android.view.View;
 import dev.amenhancer.plugin.api.AmppPlugin;
 import dev.amenhancer.plugin.api.PluginContext;
 import dev.amenhancer.plugin.api.PluginSettingsSession;
+import dev.amenhancer.plugin.api.PluginUnsupportedException;
 
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -18,7 +19,7 @@ public final class TitleScopePlugin extends AmppPlugin {
     private TitleScopeHooks hooks;
 
     @Override
-    public void onLoad(PluginContext context) {
+    public void onLoad(PluginContext context) throws Exception {
         this.runtime = context;
         ScopeConfig loaded = ScopeConfig.load(context.getDataDirectory());
         configRef.set(loaded);
@@ -28,6 +29,12 @@ public final class TitleScopePlugin extends AmppPlugin {
         this.hooks = titleHooks;
 
         context.onClose(titleHooks::closeAll);
+        if (titleHooks.getCorePolicyHookCount() == 0) {
+            titleHooks.closeAll();
+            throw new PluginUnsupportedException(
+                    "当前 AM++ 版本缺少核心元数据 Hook 目标，请更新插件或检查宿主兼容性"
+            );
+        }
     }
 
     @Override
@@ -35,9 +42,11 @@ public final class TitleScopePlugin extends AmppPlugin {
         if (runtime != null) {
             ScopeConfig cfg = configRef.get();
             runtime.log(
-                    "TitleScopePlugin started (ja=" + cfg.allowJapanese
+                    "TitleScopePlugin started (sdk=v" + PluginContext.API_VERSION
+                            + ", ja=" + cfg.allowJapanese
                             + ", ko=" + cfg.allowKorean
                             + ", zh=" + cfg.allowChinese
+                            + ", en=" + cfg.allowEnglish
                             + ", romajiOnly=" + cfg.romajiOnly
                             + ", optimizeAlbum=" + cfg.optimizeAlbumPage + ")",
                     null
