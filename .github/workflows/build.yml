@@ -2,12 +2,30 @@ name: Build AM++ Title Scope Plugin
 
 on:
   push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing or new release tag to upload the plugin ZIP to (e.g. v1.4.1)'
+        type: string
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name || inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -50,3 +68,30 @@ jobs:
           name: title-scope-plugin
           path: build/artifact-stage/
           if-no-files-found: error
+
+      - name: Upload plugin ZIP to GitHub Release
+        if: >-
+          github.event_name == 'release' ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "release" ]; then
+            TAG="$EVENT_RELEASE_TAG"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_RELEASE_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          test -n "$TAG"
+          ASSET_PATH="build/dist/title-scope-plugin.${TAG}.zip"
+          cp "build/dist/title-scope-plugin.zip" "$ASSET_PATH"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_PATH" --clobber
+          else
+            gh release create "$TAG" "$ASSET_PATH" --title "${TAG#v}" --generate-notes
+          fi
