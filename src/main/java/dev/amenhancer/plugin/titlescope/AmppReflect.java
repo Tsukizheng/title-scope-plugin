@@ -25,42 +25,74 @@ final class AmppReflect {
         }
     }
 
+    private static boolean isCompilerHelperName(String name) {
+        return name.contains("$lambda$") || name.endsWith("$default") || name.contains("$$");
+    }
+
     static List<Method> findMethods(Class<?> owner, String baseName, int paramCount) {
-        List<Method> result = new ArrayList<>();
+        List<Method> exactMatches = new ArrayList<>();
+        List<Method> mangledMatches = new ArrayList<>();
         if (owner == null || baseName == null) {
-            return result;
+            return exactMatches;
         }
         String mangledPrefix = baseName + "$";
         for (Method m : owner.getDeclaredMethods()) {
-            if (m.isBridge() || m.isSynthetic()) {
+            String name = m.getName();
+            if (m.isBridge() || m.isSynthetic() || isCompilerHelperName(name)) {
                 continue;
             }
-            String name = m.getName();
-            if ((name.equals(baseName) || name.startsWith(mangledPrefix))
-                    && m.getParameterCount() == paramCount) {
+            if (m.getParameterCount() != paramCount) {
+                continue;
+            }
+            if (name.equals(baseName)) {
                 m.setAccessible(true);
-                result.add(m);
+                exactMatches.add(m);
+            } else if (name.startsWith(mangledPrefix)) {
+                m.setAccessible(true);
+                mangledMatches.add(m);
             }
         }
+        if (mangledMatches.isEmpty()) {
+            return exactMatches;
+        }
+        if (exactMatches.isEmpty()) {
+            return mangledMatches;
+        }
+        List<Method> result = new ArrayList<>(exactMatches.size() + mangledMatches.size());
+        result.addAll(exactMatches);
+        result.addAll(mangledMatches);
         return result;
     }
 
     static List<Method> findAllMethodsByName(Class<?> owner, String baseName) {
-        List<Method> result = new ArrayList<>();
+        List<Method> exactMatches = new ArrayList<>();
+        List<Method> mangledMatches = new ArrayList<>();
         if (owner == null || baseName == null) {
-            return result;
+            return exactMatches;
         }
         String mangledPrefix = baseName + "$";
         for (Method m : owner.getDeclaredMethods()) {
-            if (m.isBridge() || m.isSynthetic()) {
+            String name = m.getName();
+            if (m.isBridge() || m.isSynthetic() || isCompilerHelperName(name)) {
                 continue;
             }
-            String name = m.getName();
-            if (name.equals(baseName) || name.startsWith(mangledPrefix)) {
+            if (name.equals(baseName)) {
                 m.setAccessible(true);
-                result.add(m);
+                exactMatches.add(m);
+            } else if (name.startsWith(mangledPrefix)) {
+                m.setAccessible(true);
+                mangledMatches.add(m);
             }
         }
+        if (mangledMatches.isEmpty()) {
+            return exactMatches;
+        }
+        if (exactMatches.isEmpty()) {
+            return mangledMatches;
+        }
+        List<Method> result = new ArrayList<>(exactMatches.size() + mangledMatches.size());
+        result.addAll(exactMatches);
+        result.addAll(mangledMatches);
         return result;
     }
 

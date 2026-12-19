@@ -6,9 +6,10 @@ import android.view.View;
 import android.view.ViewGroup;
 
 import dev.amenhancer.plugin.api.AmppPlugin;
-import dev.amenhancer.plugin.api.PluginCall;
+import dev.amenhancer.plugin.api.PluginChain;
 import dev.amenhancer.plugin.api.PluginContext;
-import dev.amenhancer.plugin.api.PluginHook;
+import dev.amenhancer.plugin.api.PluginHooks;
+import dev.amenhancer.plugin.api.PluginInterceptor;
 import dev.amenhancer.plugin.api.PluginObservation;
 import dev.amenhancer.plugin.api.PluginObserver;
 import dev.amenhancer.plugin.api.PluginRegistration;
@@ -92,7 +93,7 @@ final class TitleScopeHooks {
     private static final String CLS_SEARCH_SECTION_RESULT =
             "com.apple.android.music.mediaapi.models.internals.SearchResultsResponse$SearchSectionResultResponse";
 
-    // Apple Music host classes (7.1.0-1629 collection2 + MediaApi models + LibraryDetailsPageFragment)
+    // Apple Music host classes (7.1.0-1635 collection2 + MediaApi models + LibraryDetailsPageFragment)
     private static final String CLS_COLLECTION2_BASE_VM =
             "com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel";
     private static final String CLS_MEDIA_ENTITY =
@@ -161,7 +162,7 @@ final class TitleScopeHooks {
     private Field aliasArtistField;
     private Field aliasAlbumField;
 
-    // Pre-cached host class methods (7.1.0-1629 collection2)
+    // Pre-cached host class methods (7.1.0-1635 collection2)
     private Method vmRefreshDataMethod;
     private Method vmRefreshStateMethod;
     private Method vmPublishHeaderMethod;
@@ -193,7 +194,7 @@ final class TitleScopeHooks {
     private Method attributesGetDiscNumberMethod;
     private Method attributesGetTrackNumberMethod;
 
-    // Pre-cached host class handles (7.1.0-1629 LibraryDetailsPageFragment + ViewDataBinding + Song)
+    // Pre-cached host class handles (7.1.0-1635 LibraryDetailsPageFragment + ViewDataBinding + Song)
     private Field libFragRecyclerField;
     private Method libFragRefreshAdapterMethod;
     private Class<?> viewDataBindingCls;
@@ -272,6 +273,7 @@ final class TitleScopeHooks {
     private final Map<IdentityKey, PendingExtraSearch> pendingExtraSearches = new LinkedHashMap<>();
 
     // Diagnostics counters
+    private volatile int corePolicyHookCount = 0;
     private volatile int langHookCount = 0;
     private volatile int cacheHookCount = 0;
     private volatile int albumHookCount = 0;
@@ -286,6 +288,10 @@ final class TitleScopeHooks {
         this.context = context;
         this.configRef = configRef;
         this.searchIndex = new LibrarySearchIndex(context.getDataDirectory());
+    }
+
+    int getCorePolicyHookCount() {
+        return corePolicyHookCount;
     }
 
     int getInstalledHookCount() {
@@ -369,8 +375,10 @@ final class TitleScopeHooks {
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.2.11 installed total=" + getInstalledHookCount()
-                        + " (lang=" + langHookCount
+                "TitleScopeHooks v1.3.0 (SDK v" + PluginContext.API_VERSION
+                        + ") installed total=" + getInstalledHookCount()
+                        + " (core=" + corePolicyHookCount
+                        + ", lang=" + langHookCount
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
                         + ", lib=" + libraryHookCount
@@ -510,9 +518,10 @@ final class TitleScopeHooks {
             attributesGetTrackNumberMethod = AmppReflect.findMethodInHierarchy(attrCls, "getTrackNumber", 0);
         }
 
+        Class<?> recyclerViewCls = AmppReflect.loadClassOrNull(hostLoader, CLS_RECYCLER_VIEW);
         Class<?> libFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_DETAILS_PAGE_FRAGMENT);
         if (libFragCls != null) {
-            libFragRecyclerField = findRecyclerFieldOnFragment(libFragCls);
+            libFragRecyclerField = findRecyclerFieldOnFragment(libFragCls, recyclerViewCls);
             libFragRefreshAdapterMethod = AmppReflect.findMethodInHierarchy(libFragCls, "refreshAdapter", 1);
         }
 
@@ -558,7 +567,7 @@ final class TitleScopeHooks {
         }
     }
 
-    private static Field findRecyclerFieldOnFragment(Class<?> fragmentCls) {
+    private static Field findRecyclerFieldOnFragment(Class<?> fragmentCls, Class<?> recyclerViewCls) {
         Field fallback = null;
         Class<?> current = fragmentCls;
         while (current != null && current != Object.class) {
@@ -574,7 +583,8 @@ final class TitleScopeHooks {
                 }
                 if (fallback == null
                         && ViewGroup.class.isAssignableFrom(type)
-                        && (typeName.endsWith("RecyclerView") || "L".equals(f.getName()))) {
+                        && (typeName.endsWith("RecyclerView")
+                                || (recyclerViewCls != null && recyclerViewCls.isAssignableFrom(type)))) {
                     f.setAccessible(true);
                     fallback = f;
                 }
@@ -631,11 +641,11 @@ final class TitleScopeHooks {
         return null;
     }
 
-    private boolean registerHook(Method method, PluginHook hook) {
+    private boolean registerIntercept(Method method, int priority, PluginInterceptor interceptor) {
         if (method == null) {
             return false;
         }
-        PluginRegistration reg = context.getHooks().hook(method, false, hook);
+        PluginRegistration reg = context.getHooks().intercept(method, priority, false, interceptor);
         registrations.add(reg);
         return true;
     }
@@ -644,7 +654,7 @@ final class TitleScopeHooks {
         if (method == null) {
             return false;
         }
-        PluginRegistration reg = context.getHooks().observe(method, observer);
+        PluginRegistration reg = context.getHooks().observe(method, PluginHooks.PRIORITY_DEFAULT, observer);
         registrations.add(reg);
         return true;
     }
@@ -660,7 +670,7 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 1. Low-frequency Language & Cache Policy Hooks (5 hooks total)
+    // 1. Low-frequency Language & Cache Policy Hooks (5 SDK v2 interceptors)
     // -------------------------------------------------------------------------
 
     private void installScopePolicyHooks(ClassLoader amppLoader) {
@@ -670,65 +680,67 @@ final class TitleScopeHooks {
             // Gatekeeper for supportedOriginalLanguageOrNull, canonicalCachedOriginalAlias,
             // AppleOriginalMetadataCache SQLite/SharedPreferences reads, and original entity queries.
             for (Method m : AmppReflect.findMethods(companionCls, "storefrontForOriginalLanguage", 1)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 1 || !(args[0] instanceof String)) {
-                                return;
-                            }
-                            String lang = (String) args[0];
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    boolean overrideResult = false;
+                    String replacement = null;
+                    try {
+                        Object arg0 = chain.getArg(0);
+                        if (arg0 instanceof String) {
+                            String lang = (String) arg0;
                             if (ScopeConfig.isEnglishLanguage(lang)) {
+                                overrideResult = true;
                                 if (configRef.get().allowEnglish) {
-                                    call.returnResult("us");
+                                    replacement = "us";
                                 } else {
                                     blockedCount.incrementAndGet();
-                                    call.returnResult(null);
+                                    replacement = null;
                                 }
-                                return;
-                            }
-                            if (!configRef.get().isLanguageAllowed(lang)) {
+                            } else if (!configRef.get().isLanguageAllowed(lang)) {
                                 blockedCount.incrementAndGet();
-                                call.returnResult(null);
+                                overrideResult = true;
+                                replacement = null;
                             }
-                        } catch (Throwable err) {
-                            context.log("storefrontForOriginalLanguage filter error", err);
                         }
+                    } catch (Throwable err) {
+                        context.log("storefrontForOriginalLanguage filter error", err);
                     }
+                    if (overrideResult) {
+                        return replacement;
+                    }
+                    return chain.proceed();
                 })) {
                     cacheHookCount++;
+                    corePolicyHookCount++;
                 }
             }
 
             // Hook 2: isAcceptableOriginalAlias(Alias, String)
             // Filters pre-warmed memoryCache entries in AppleOriginalMetadataCache.
             for (Method m : AmppReflect.findMethods(companionCls, "isAcceptableOriginalAlias", 2)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.filterCachedAliases) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 2) {
-                                return;
-                            }
-                            Object alias = args[0];
-                            String sourceLang = args[1] instanceof String ? (String) args[1] : null;
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    boolean reject = false;
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (cfg.filterCachedAliases) {
+                            Object alias = chain.getArg(0);
+                            Object rawSourceLang = chain.getArg(1);
+                            String sourceLang = rawSourceLang instanceof String ? (String) rawSourceLang : null;
                             if ((sourceLang != null && !cfg.isLanguageAllowed(sourceLang))
                                     || (alias != null && !isAliasObjectAllowedFast(cfg, alias))) {
                                 blockedCount.incrementAndGet();
-                                call.returnResult(Boolean.FALSE);
+                                reject = true;
                             }
-                        } catch (Throwable err) {
-                            context.log("isAcceptableOriginalAlias filter error", err);
                         }
+                    } catch (Throwable err) {
+                        context.log("isAcceptableOriginalAlias filter error", err);
                     }
+                    if (reject) {
+                        return Boolean.FALSE;
+                    }
+                    return chain.proceed();
                 })) {
                     cacheHookCount++;
+                    corePolicyHookCount++;
                 }
             }
 
@@ -737,93 +749,98 @@ final class TitleScopeHooks {
                 if (!List.class.isAssignableFrom(m.getReturnType())) {
                     continue;
                 }
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void after(PluginCall call) {
-                        try {
-                            if (call.getThrowable() != null) {
-                                return;
-                            }
-                            Object res = call.getResult();
-                            if (!(res instanceof List<?>)) {
-                                return;
-                            }
-                            List<?> rawList = (List<?>) res;
-                            ScopeConfig cfg = configRef.get();
-                            if (rawList.isEmpty()) {
-                                Object[] args = call.getArguments();
-                                if (cfg.allowEnglish && args != null && args.length >= 3) {
-                                    String genre = args[0] instanceof String ? (String) args[0] : null;
-                                    Object catalogGenresObj = args[1];
-                                    String isrc = args[2] instanceof String ? (String) args[2] : null;
-                                    if (ScopeConfig.isWesternIsrc(isrc)
-                                            && !hasCjkOrAsianGenre(genre, catalogGenresObj)) {
-                                        call.returnResult(Collections.singletonList("en-US"));
-                                    }
-                                }
-                                return;
-                            }
-                            List<Object> filtered = null;
-                            for (int i = 0; i < rawList.size(); i++) {
-                                Object item = rawList.get(i);
-                                boolean allowed = item != null && cfg.isLanguageAllowed(item.toString());
-                                if (!allowed && filtered == null) {
-                                    filtered = new ArrayList<>(rawList.size());
-                                    for (int j = 0; j < i; j++) {
-                                        filtered.add(rawList.get(j));
-                                    }
-                                } else if (allowed && filtered != null) {
-                                    filtered.add(item);
-                                }
-                            }
-                            if (filtered != null) {
-                                blockedCount.addAndGet(rawList.size() - filtered.size());
-                                call.returnResult(filtered);
-                            }
-                        } catch (Throwable err) {
-                            context.log("languageTagsForOriginalMetadata filter error", err);
-                        }
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    String genre = null;
+                    Object catalogGenresObj = null;
+                    String isrc = null;
+                    try {
+                        Object arg0 = chain.getArg(0);
+                        genre = arg0 instanceof String ? (String) arg0 : null;
+                        catalogGenresObj = chain.getArg(1);
+                        Object arg2 = chain.getArg(2);
+                        isrc = arg2 instanceof String ? (String) arg2 : null;
+                    } catch (Throwable err) {
+                        context.log("languageTagsForOriginalMetadata arg read error", err);
                     }
+                    Object res = chain.proceed();
+                    try {
+                        if (!(res instanceof List<?>)) {
+                            return res;
+                        }
+                        List<?> rawList = (List<?>) res;
+                        ScopeConfig cfg = configRef.get();
+                        if (rawList.isEmpty()) {
+                            if (cfg.allowEnglish
+                                    && ScopeConfig.isWesternIsrc(isrc)
+                                    && !hasCjkOrAsianGenre(genre, catalogGenresObj)) {
+                                return Collections.singletonList("en-US");
+                            }
+                            return res;
+                        }
+                        List<Object> filtered = null;
+                        for (int i = 0; i < rawList.size(); i++) {
+                            Object item = rawList.get(i);
+                            boolean allowed = item != null && cfg.isLanguageAllowed(item.toString());
+                            if (!allowed && filtered == null) {
+                                filtered = new ArrayList<>(rawList.size());
+                                for (int j = 0; j < i; j++) {
+                                    filtered.add(rawList.get(j));
+                                }
+                            } else if (allowed && filtered != null) {
+                                filtered.add(item);
+                            }
+                        }
+                        if (filtered != null) {
+                            blockedCount.addAndGet(rawList.size() - filtered.size());
+                            return filtered;
+                        }
+                    } catch (Throwable err) {
+                        context.log("languageTagsForOriginalMetadata filter error", err);
+                    }
+                    return res;
                 })) {
                     langHookCount++;
+                    corePolicyHookCount++;
                 }
             }
 
             // Hook 5: isConfidentOriginalSongAlias(Alias, String, String)
             // Accepts en-US aliases only when replacing Han artist/title with Latin letters.
             for (Method m : AmppReflect.findMethods(companionCls, "isConfidentOriginalSongAlias", 3)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.allowEnglish) {
-                                return;
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    boolean overrideResult = false;
+                    boolean accepted = false;
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (cfg.allowEnglish) {
+                            Object alias = chain.getArg(0);
+                            if (alias != null) {
+                                String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+                                if (ScopeConfig.isEnglishLanguage(lang)) {
+                                    String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                                    String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                                    String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+                                    Object rawLocTitle = chain.getArg(1);
+                                    Object rawLocArtist = chain.getArg(2);
+                                    String localizedTitle = rawLocTitle instanceof String ? (String) rawLocTitle : null;
+                                    String localizedArtist = rawLocArtist instanceof String ? (String) rawLocArtist : null;
+                                    accepted = ScopeConfig.isConfidentEnglishSongAlias(
+                                            aliasTitle, aliasArtist, aliasAlbum, localizedTitle, localizedArtist
+                                    );
+                                    overrideResult = true;
+                                }
                             }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 3 || args[0] == null) {
-                                return;
-                            }
-                            Object alias = args[0];
-                            String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
-                            if (!ScopeConfig.isEnglishLanguage(lang)) {
-                                return;
-                            }
-                            String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
-                            String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
-                            String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
-                            String localizedTitle = args[1] instanceof String ? (String) args[1] : null;
-                            String localizedArtist = args[2] instanceof String ? (String) args[2] : null;
-                            boolean accepted = ScopeConfig.isConfidentEnglishSongAlias(
-                                    aliasTitle, aliasArtist, aliasAlbum, localizedTitle, localizedArtist
-                            );
-                            call.returnResult(Boolean.valueOf(accepted));
-                        } catch (Throwable err) {
-                            context.log("isConfidentOriginalSongAlias filter error", err);
                         }
+                    } catch (Throwable err) {
+                        context.log("isConfidentOriginalSongAlias filter error", err);
                     }
+                    if (overrideResult) {
+                        return Boolean.valueOf(accepted);
+                    }
+                    return chain.proceed();
                 })) {
                     langHookCount++;
+                    corePolicyHookCount++;
                 }
             }
         } else {
@@ -834,41 +851,38 @@ final class TitleScopeHooks {
         Class<?> policyCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ORIGINAL_POLICY);
         if (policyCls != null) {
             for (Method m : AmppReflect.findMethods(policyCls, "shouldProbeCjkOriginalMetadata", 4)) {
-                if (registerHook(m, new PluginHook() {
-                    @Override
-                    public void before(PluginCall call) {
-                        try {
-                            ScopeConfig cfg = configRef.get();
-                            if (!cfg.romajiOnly) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 2) {
-                                return;
-                            }
-                            String mediaId = args[0] instanceof String ? ((String) args[0]).trim() : null;
-                            String title = args[1] instanceof String ? (String) args[1] : null;
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    boolean skipProbe = false;
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (cfg.romajiOnly) {
+                            Object arg0 = chain.getArg(0);
+                            Object arg1 = chain.getArg(1);
+                            String mediaId = arg0 instanceof String ? ((String) arg0).trim() : null;
+                            String title = arg1 instanceof String ? (String) arg1 : null;
                             if (title != null && ScopeConfig.containsCjkKanaOrHangul(title)) {
-                                String artist = (args.length >= 3 && args[2] instanceof String)
-                                        ? (String) args[2]
-                                        : null;
-                                String genre = (args.length >= 4 && args[3] instanceof String)
-                                        ? (String) args[3]
-                                        : null;
+                                Object arg2 = chain.getArg(2);
+                                Object arg3 = chain.getArg(3);
+                                String artist = arg2 instanceof String ? (String) arg2 : null;
+                                String genre = arg3 instanceof String ? (String) arg3 : null;
                                 boolean isAlbumWestern = mediaId != null
                                         && !mediaId.isEmpty()
                                         && westernAlbumTrackIds.contains(mediaId);
-                                if (cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern)) {
-                                    return;
+                                if (!cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern)) {
+                                    skipProbe = true;
                                 }
-                                call.returnResult(Boolean.FALSE);
                             }
-                        } catch (Throwable err) {
-                            context.log("shouldProbeCjkOriginalMetadata filter error", err);
                         }
+                    } catch (Throwable err) {
+                        context.log("shouldProbeCjkOriginalMetadata filter error", err);
                     }
+                    if (skipProbe) {
+                        return Boolean.FALSE;
+                    }
+                    return chain.proceed();
                 })) {
                     langHookCount++;
+                    corePolicyHookCount++;
                 }
             }
         } else {
@@ -899,7 +913,7 @@ final class TitleScopeHooks {
         if (libHooksCls != null) {
             Method regEntity = AmppReflect.findMethod(libHooksCls, "registerEntity", 6);
             if (regEntity != null) {
-                PluginRegistration reg = context.getHooks().observe(regEntity, new PluginObserver() {
+                PluginRegistration reg = context.getHooks().observe(regEntity, PluginHooks.PRIORITY_DEFAULT, new PluginObserver() {
                     @Override
                     public void before(PluginObservation call) {
                         tryCaptureBridge(call.getReceiver(), true);
@@ -915,7 +929,7 @@ final class TitleScopeHooks {
         if (resCoordCls != null) {
             Method scheduleMethod = AmppReflect.findMethod(resCoordCls, "schedule", 3);
             if (scheduleMethod != null) {
-                PluginRegistration reg = context.getHooks().observe(scheduleMethod, new PluginObserver() {
+                PluginRegistration reg = context.getHooks().observe(scheduleMethod, PluginHooks.PRIORITY_DEFAULT, new PluginObserver() {
                     @Override
                     public void before(PluginObservation call) {
                         tryCaptureBridge(call.getReceiver(), false);
@@ -931,7 +945,7 @@ final class TitleScopeHooks {
         if (regCoordCls != null) {
             Method regPlaybackMethod = AmppReflect.findMethod(regCoordCls, "registerPlaybackItem", 4);
             if (regPlaybackMethod != null) {
-                PluginRegistration reg = context.getHooks().observe(regPlaybackMethod, new PluginObserver() {
+                PluginRegistration reg = context.getHooks().observe(regPlaybackMethod, PluginHooks.PRIORITY_DEFAULT, new PluginObserver() {
                     @Override
                     public void before(PluginObservation call) {
                         try {
@@ -1004,7 +1018,7 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 3. Apple Music 7.1.0-1629 collection2 Album Page Auto-Correction
+    // 3. Apple Music 7.1.0-1635 collection2 Album Page Auto-Correction
     // -------------------------------------------------------------------------
 
     private void installCollection2AlbumHooks(ClassLoader amppLoader, ClassLoader hostLoader) {
@@ -2332,7 +2346,7 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Apple Music 7.1.0-1629 Library Details (资料库 - 歌曲 等) Optimization
+    // 4. Apple Music 7.1.0-1635 Library Details (资料库 - 歌曲 等) Optimization
     // -------------------------------------------------------------------------
 
     private void installLibraryDetailsHooks(ClassLoader hostLoader) {
@@ -3607,7 +3621,7 @@ final class TitleScopeHooks {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Apple Music 7.1.0-1629 Library Search Reverse Lookup
+    // 5. Apple Music 7.1.0-1635 Library Search Reverse Lookup
     // -------------------------------------------------------------------------
 
     private void installLibrarySearchHooks(ClassLoader hostLoader) {
@@ -4675,8 +4689,15 @@ final class TitleScopeHooks {
 
                 Handler handler = null;
                 if (runtimeObj != null) {
-                    Object hObj = AmppReflect.getFieldFast(
-                            AmppReflect.findFieldInHierarchy(runtimeObj.getClass(), "mainHandler"), runtimeObj);
+                    Method getMainHandlerM = AmppReflect.findMethodInHierarchy(
+                            runtimeObj.getClass(), "getMainHandler", 0
+                    );
+                    Object hObj = getMainHandlerM != null ? invokeSafe(getMainHandlerM, runtimeObj) : null;
+                    if (!(hObj instanceof Handler)) {
+                        hObj = AmppReflect.getFieldFast(
+                                AmppReflect.findFieldInHierarchy(runtimeObj.getClass(), "mainHandler"), runtimeObj
+                        );
+                    }
                     if (hObj instanceof Handler) {
                         handler = (Handler) hObj;
                     }

@@ -131,6 +131,10 @@ final class ScopeSettingsView {
         MiuixPalette palette = MiuixPalette.of(isNightMode(uiContext));
 
         ScrollView scrollView = new ScrollView(uiContext);
+        scrollView.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
         scrollView.setNestedScrollingEnabled(true);
         // Inherit the host MiuixTheme surface color seamlessly.
         scrollView.setBackgroundColor(Color.TRANSPARENT);
@@ -144,15 +148,14 @@ final class ScopeSettingsView {
                 ViewGroup.LayoutParams.WRAP_CONTENT
         ));
 
-        LinearLayout contentColumn = new LinearLayout(uiContext);
+        int maxContentWidth = dp(uiContext, 640);
+        LinearLayout contentColumn = new MaxWidthLinearLayout(uiContext, maxContentWidth);
         contentColumn.setOrientation(LinearLayout.VERTICAL);
         int hPad = dp(uiContext, 12);
         contentColumn.setPadding(hPad, dp(uiContext, 8), hPad, dp(uiContext, 24));
 
-        int maxContentWidth = dp(uiContext, 640);
-        int screenWidth = uiContext.getResources().getDisplayMetrics().widthPixels;
         FrameLayout.LayoutParams colParams = new FrameLayout.LayoutParams(
-                Math.min(screenWidth, maxContentWidth),
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER_HORIZONTAL
         );
@@ -328,7 +331,7 @@ final class ScopeSettingsView {
                 uiContext,
                 statusCard,
                 "宿主版本",
-                runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ")",
+                runtime.getHostVersionName() + " (" + runtime.getHostVersionCode() + ") · SDK v" + PluginContext.API_VERSION,
                 palette
         );
         addDivider(uiContext, statusCard, palette.divider);
@@ -627,6 +630,25 @@ final class ScopeSettingsView {
         row.addView(valueView);
 
         card.addView(row);
+    }
+
+    private static final class MaxWidthLinearLayout extends LinearLayout {
+        private final int maxWidthPx;
+
+        MaxWidthLinearLayout(Context context, int maxWidthPx) {
+            super(context);
+            this.maxWidthPx = maxWidthPx;
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int measuredWidth = MeasureSpec.getSize(widthMeasureSpec);
+            if (maxWidthPx > 0 && measuredWidth > maxWidthPx) {
+                int mode = MeasureSpec.getMode(widthMeasureSpec);
+                widthMeasureSpec = MeasureSpec.makeMeasureSpec(maxWidthPx, mode);
+            }
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+        }
     }
 
     private static int dp(Context context, int value) {
