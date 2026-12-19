@@ -82,6 +82,7 @@
   * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel` / `AlbumViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()` / `getSortedViews()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接、底部推荐区块修正与在线目录完整保留）
   * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment` / `LibraryRecentlyAddedFragment` / `LibraryFragment`：`onResume` / `onDestroyView`（资料库主页、最近添加及列表可见行防抖扫描、`getCloudId()` 目录 ID 提取、异步 SQLite 缓存恢复与 `ViewDataBinding` 重绑）
   * `com.apple.android.music.library2.LibraryMainContentEpoxyController` / `Typed5EpoxyController`：只读观察 `buildModels(5)`，针对资料库主页最近添加网格预应用内存缓存、异步恢复 SQLite（`V2:ALBUM:` / `V2:ARTIST:`）与触发原地区解析，并通过 `setData(5)` 安全触发 Epoxy 局部重建
+  * `com.apple.android.music.library3.LibraryComposeContentFragment`：只读观察 `PageContent(2)`，绕过宿主 `MAX_VISIBLE_RESOLUTION_IDS = 12` 的冷启动截断限制，对“最近添加”全量可见及待滚动项执行内存缓存预填、异步 SQLite 恢复（`V2:ALBUM:` / `V2:ARTIST:`）与流派原地区解析，并通过 AM++ `refreshComposeStates` 触发 Compose 网格局部刷新
   * `com.apple.android.music.library.LibraryDetailsViewModel`：结构化 Hook `createDataSource` 与底层分组/条目数据源（零硬编码混淆类名），按修正后艺人名动态重排并同步更新内联分组头与 `FastScroller`
   * `SVMediaLibrary$SVMediaLibraryNative.searchForPattern` 与 `MediaApiSearchSessionImpl$Companion.transformSearchResultsToMediaApi`（资料库修正名称反查与结果合并）
 * 所有回调均具备 `try/catch` 隔离与空安全降级处理；核心策略 Hook 全部缺失时将抛出 `PluginUnsupportedException`，在部分仅匹配 `7.1.0-1635` 混淆签名的接口不匹配时将自动跳过对应子优化，不会影响宿主正常运行。

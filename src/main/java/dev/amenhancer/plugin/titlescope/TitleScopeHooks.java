@@ -123,6 +123,12 @@ final class TitleScopeHooks {
             "com.apple.android.music.library.fragments.LibraryFragment";
     private static final String CLS_LIBRARY_MAIN_EPOXY_CONTROLLER =
             "com.apple.android.music.library2.LibraryMainContentEpoxyController";
+    private static final String CLS_LIBRARY_COMPOSE_CONTENT_FRAGMENT =
+            "com.apple.android.music.library3.LibraryComposeContentFragment";
+    private static final String CLS_BASE_ACTIVITY_FRAGMENT =
+            "com.apple.android.music.common.BaseActivityFragment";
+    private static final String CLS_LIBRARY_VIEW_MODEL =
+            "com.apple.android.music.library2.LibraryViewModel";
     private static final String CLS_TYPED5_EPOXY_CONTROLLER =
             "com.apple.android.music.common.recyclerview.Typed5EpoxyController";
     private static final String CLS_LIBRARY_ATTRIBUTES =
@@ -376,6 +382,12 @@ final class TitleScopeHooks {
             new ConcurrentHashMap<>();
     private volatile int libraryEpoxyHookCount = 0;
 
+    // Apple Music 7.1.0 library3 LibraryComposeContentFragment recently-added Compose grid tracking
+    private volatile Method baseFragGetLibraryVmMethod;
+    private volatile Method libVmGetRecentItemsLiveResultMethod;
+    private volatile Method liveDataGetValueMethod;
+    private volatile int libraryComposeHookCount = 0;
+
     // Apple Music 7.1.0 library search reverse-lookup handles & state
     private volatile Method svSearchForPatternMethod;
     private volatile Method svVectorSizeMethod;
@@ -530,6 +542,7 @@ final class TitleScopeHooks {
         installCollection2AlbumHooks(amppLoader, hostLoader);
         installLibraryDetailsHooks(hostLoader);
         installLibraryMainEpoxyHooks(hostLoader);
+        installLibraryComposeHooks(hostLoader);
         installLibraryArtistSortHooks(hostLoader);
         installLibrarySearchHooks(hostLoader);
 
@@ -542,6 +555,7 @@ final class TitleScopeHooks {
                         + ", album=" + albumHookCount
                         + ", lib=" + libraryHookCount
                         + ", libEpoxy=" + libraryEpoxyHookCount
+                        + ", libCompose=" + libraryComposeHookCount
                         + ", search=" + searchHookCount
                         + ", vdbGet=" + (vdbGetBindingMethod != null)
                         + ", vdbInv=" + (vdbInvalidateAllMethod != null)
@@ -4939,17 +4953,21 @@ final class TitleScopeHooks {
 
     private static final class LibraryEpoxySession {
         final WeakReference<Object> controllerRef;
+        final boolean isCompose;
         final Map<String, List<WeakReference<Object>>> entitiesById = new ConcurrentHashMap<>();
         final Map<String, String[]> rawMetaById = new ConcurrentHashMap<>();
         final Map<String, String> entityKindById = new ConcurrentHashMap<>();
+        final Map<String, String> primaryIdByAltId = new ConcurrentHashMap<>();
         final Map<String, String> lastAppliedSignatureById = new ConcurrentHashMap<>();
         final Set<String> triggeredResolveIds = ConcurrentHashMap.newKeySet();
         final AtomicBoolean rebuildScheduled = new AtomicBoolean(false);
+        final AtomicBoolean summaryLogged = new AtomicBoolean(false);
         volatile Runnable pendingRebuildRunnable = null;
         volatile int bridgeRetryCount = 0;
 
-        LibraryEpoxySession(Object controller) {
+        LibraryEpoxySession(Object controller, boolean isCompose) {
             this.controllerRef = new WeakReference<>(controller);
+            this.isCompose = isCompose;
         }
     }
 
@@ -5023,7 +5041,7 @@ final class TitleScopeHooks {
                         if (handles == null) {
                             return;
                         }
-                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller);
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller, false);
                         preApplyLibraryEpoxyAliasesSync(handles, configRef.get(), session, (Iterable<?>) args[2]);
                     } catch (Throwable err) {
                         context.log("library epoxy buildModels before error", err);
@@ -5053,7 +5071,7 @@ final class TitleScopeHooks {
                         if (snapshot.isEmpty()) {
                             return;
                         }
-                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller);
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller, false);
                         getMainHandler().post(() -> {
                             try {
                                 processLibraryEpoxyRecentItems(session, snapshot);
@@ -5072,13 +5090,140 @@ final class TitleScopeHooks {
         }
     }
 
-    private LibraryEpoxySession getOrCreateLibraryEpoxySession(Object controller) {
+    private void installLibraryComposeHooks(ClassLoader hostLoader) {
+        Class<?> fragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_COMPOSE_CONTENT_FRAGMENT);
+        if (fragCls == null) {
+            context.log("library compose: LibraryComposeContentFragment not found", null);
+            return;
+        }
+        Method getVmMethod = AmppReflect.findMethodInHierarchy(fragCls, "getLibraryViewModel", 0);
+        if (getVmMethod == null) {
+            Class<?> baseFragCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_ACTIVITY_FRAGMENT);
+            if (baseFragCls != null) {
+                getVmMethod = AmppReflect.findMethodInHierarchy(baseFragCls, "getLibraryViewModel", 0);
+            }
+        }
+        baseFragGetLibraryVmMethod = getVmMethod;
+        Class<?> libVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_VIEW_MODEL);
+        if (libVmCls != null) {
+            libVmGetRecentItemsLiveResultMethod = AmppReflect.findMethodInHierarchy(
+                    libVmCls, "getRecentItemsLiveResult", 0);
+        }
+        List<Method> pageContentMethods = AmppReflect.findMethods(fragCls, "PageContent", 2);
+        if (pageContentMethods.isEmpty()) {
+            context.log("library compose: PageContent(2) not found", null);
+            return;
+        }
+        for (Method pageContentMethod : pageContentMethods) {
+            if (registerObserve(pageContentMethod, new PluginObserver() {
+                @Override
+                public void before(PluginObservation call) {
+                    try {
+                        if (!configRef.get().optimizeLibrarySongs) {
+                            return;
+                        }
+                        Object fragment = call.getReceiver();
+                        if (fragment == null) {
+                            return;
+                        }
+                        Iterable<?> recentItems = extractLibraryComposeRecentItems(fragment);
+                        if (recentItems == null) {
+                            return;
+                        }
+                        BridgeHandles handles = bridgeHandles;
+                        if (handles == null) {
+                            return;
+                        }
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(fragment, true);
+                        preApplyLibraryEpoxyAliasesSync(handles, configRef.get(), session, recentItems);
+                    } catch (Throwable err) {
+                        context.log("library compose PageContent before error", err);
+                    }
+                }
+
+                @Override
+                public void after(PluginObservation call) {
+                    try {
+                        if (call.getThrowable() != null || !configRef.get().optimizeLibrarySongs) {
+                            return;
+                        }
+                        Object fragment = call.getReceiver();
+                        if (fragment == null) {
+                            return;
+                        }
+                        Iterable<?> recentItems = extractLibraryComposeRecentItems(fragment);
+                        if (recentItems == null) {
+                            return;
+                        }
+                        List<Object> snapshot = new ArrayList<>();
+                        for (Object entity : recentItems) {
+                            if (entity != null) {
+                                snapshot.add(entity);
+                                if (snapshot.size() >= MAX_LIBRARY_EPOXY_RECENT_ITEMS) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (snapshot.isEmpty()) {
+                            return;
+                        }
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(fragment, true);
+                        getMainHandler().post(() -> {
+                            try {
+                                processLibraryEpoxyRecentItems(session, snapshot);
+                            } catch (Throwable err) {
+                                context.log("library compose process error", err);
+                            }
+                        });
+                    } catch (Throwable err) {
+                        context.log("library compose PageContent after error", err);
+                    }
+                }
+            })) {
+                libraryComposeHookCount++;
+                libraryHookCount++;
+            }
+        }
+    }
+
+    private Iterable<?> extractLibraryComposeRecentItems(Object fragment) {
+        if (fragment == null) {
+            return null;
+        }
+        Method getVm = baseFragGetLibraryVmMethod;
+        if (getVm == null) {
+            getVm = AmppReflect.findMethodInHierarchy(fragment.getClass(), "getLibraryViewModel", 0);
+            baseFragGetLibraryVmMethod = getVm;
+        }
+        Object vm = invokeSafe(getVm, fragment);
+        if (vm == null) {
+            return null;
+        }
+        Method getLiveResult = libVmGetRecentItemsLiveResultMethod;
+        if (getLiveResult == null) {
+            getLiveResult = AmppReflect.findMethodInHierarchy(vm.getClass(), "getRecentItemsLiveResult", 0);
+            libVmGetRecentItemsLiveResultMethod = getLiveResult;
+        }
+        Object liveData = invokeSafe(getLiveResult, vm);
+        if (liveData == null) {
+            return null;
+        }
+        Method getValue = liveDataGetValueMethod;
+        if (getValue == null) {
+            getValue = AmppReflect.findMethodInHierarchy(liveData.getClass(), "getValue", 0);
+            liveDataGetValueMethod = getValue;
+        }
+        Object val = invokeSafe(getValue, liveData);
+        return val instanceof Iterable<?> ? (Iterable<?>) val : null;
+    }
+
+    private LibraryEpoxySession getOrCreateLibraryEpoxySession(Object controller, boolean isCompose) {
         synchronized (libraryEpoxySessionsByController) {
             LibraryEpoxySession existing = libraryEpoxySessionsByController.get(controller);
             if (existing != null) {
                 return existing;
             }
-            LibraryEpoxySession created = new LibraryEpoxySession(controller);
+            LibraryEpoxySession created = new LibraryEpoxySession(controller, isCompose);
             libraryEpoxySessionsByController.put(controller, created);
             return created;
         }
@@ -5101,15 +5246,24 @@ final class TitleScopeHooks {
             return;
         }
         Object controller = session.controllerRef.get();
-        if (controller == null || typed5DataFields == null || typed5DataFields.length < 3) {
+        if (controller == null) {
             return;
         }
-        Object data3 = AmppReflect.getFieldFast(typed5DataFields[2], controller);
-        if (!(data3 instanceof Iterable<?>)) {
+        Iterable<?> recentItems;
+        if (session.isCompose) {
+            recentItems = extractLibraryComposeRecentItems(controller);
+        } else {
+            if (typed5DataFields == null || typed5DataFields.length < 3) {
+                return;
+            }
+            Object data3 = AmppReflect.getFieldFast(typed5DataFields[2], controller);
+            recentItems = data3 instanceof Iterable<?> ? (Iterable<?>) data3 : null;
+        }
+        if (recentItems == null) {
             return;
         }
         List<Object> snapshot = new ArrayList<>();
-        for (Object entity : (Iterable<?>) data3) {
+        for (Object entity : recentItems) {
             if (entity != null) {
                 snapshot.add(entity);
                 if (snapshot.size() >= MAX_LIBRARY_EPOXY_RECENT_ITEMS) {
@@ -5188,6 +5342,10 @@ final class TitleScopeHooks {
         WeakReference<LibraryEpoxySession> sessionRef = new WeakReference<>(session);
         List<String> visibleIds = new ArrayList<>();
         List<String> songIdsToSchedule = new ArrayList<>();
+        List<String> composeRefreshIds = session.isCompose ? new ArrayList<>() : null;
+        List<Object> composeRefreshAliases = session.isCompose ? new ArrayList<>() : null;
+        int preHitCount = 0;
+        int triggeredCount = 0;
         boolean anyMutated = false;
 
         for (Object entity : snapshot) {
@@ -5217,6 +5375,7 @@ final class TitleScopeHooks {
             libraryEpoxySessionByMediaId.put(mediaId, sessionRef);
             for (String altId : altIds) {
                 libraryEpoxySessionByMediaId.putIfAbsent(altId, sessionRef);
+                session.primaryIdByAltId.putIfAbsent(altId, mediaId);
                 // AM++ may fire the override callback with an alternate id (catalog/cloud id),
                 // so the session must be able to find the entity under every known id.
                 registerEntityWeakRef(session.entitiesById, altId, entity);
@@ -5243,12 +5402,18 @@ final class TitleScopeHooks {
 
             Object alias = lookupInMemoryRecentAlias(handles, cfg, mediaId, altIds, kind, rawTitle, rawArtist);
             if (alias != null) {
+                preHitCount++;
                 if (!handles.hasOriginalMetadata(mediaId) && aliasMatchesEntityKind(alias, kind)) {
                     handles.rememberOriginalMetadata(mediaId, alias, true);
                 }
                 recordAliasInSearchIndex(mediaId, rawTitle, rawArtist, rawAlbum, alias);
-                if (applyAliasToRecentEntity(entity, alias, kind)) {
+                boolean mutated = applyAliasToRecentEntity(entity, alias, kind);
+                if (mutated) {
                     anyMutated = true;
+                    if (session.isCompose) {
+                        composeRefreshIds.add(mediaId);
+                        composeRefreshAliases.add(alias);
+                    }
                 }
                 session.lastAppliedSignatureById.put(mediaId, aliasSignature(alias));
             }
@@ -5272,6 +5437,7 @@ final class TitleScopeHooks {
                         if (handles.resolveOriginalEntityForInApp(
                                 mediaId, handles.localizedEntityAlbum, targetLang, false, handles.priorityVisible)) {
                             libraryTriggerCount.incrementAndGet();
+                            triggeredCount++;
                         } else {
                             session.triggeredResolveIds.remove(mediaId);
                         }
@@ -5281,12 +5447,14 @@ final class TitleScopeHooks {
                         if (handles.resolveCachedOriginalEntity(
                                 mediaId, handles.localizedEntityAlbum, false, handles.priorityVisible)) {
                             libraryTriggerCount.incrementAndGet();
+                            triggeredCount++;
                         } else {
                             session.triggeredResolveIds.remove(mediaId);
                         }
                     }
                 } else if ("SONG".equals(kind)) {
                     songIdsToSchedule.add(mediaId);
+                    triggeredCount++;
                 } else if ("ARTIST".equals(kind)) {
                     handles.resetOriginalResolutionState(mediaId);
                     String artistLang = handles.lookupKnownOriginalLanguage(
@@ -5301,6 +5469,7 @@ final class TitleScopeHooks {
                     }
                     if (invoked) {
                         libraryTriggerCount.incrementAndGet();
+                        triggeredCount++;
                     } else {
                         session.triggeredResolveIds.remove(mediaId);
                     }
@@ -5317,7 +5486,22 @@ final class TitleScopeHooks {
             libraryTriggerCount.incrementAndGet();
         }
         if (anyMutated) {
-            scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+            if (session.isCompose) {
+                for (int i = 0; i < composeRefreshIds.size(); i++) {
+                    handles.refreshComposeStates(composeRefreshIds.get(i), composeRefreshAliases.get(i));
+                }
+            } else {
+                scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+            }
+        }
+        if (triggeredCount > 0 || (preHitCount > 0 && session.summaryLogged.compareAndSet(false, true))) {
+            context.log(
+                    "libRecent(" + (session.isCompose ? "compose" : "epoxy")
+                            + "): items=" + snapshot.size()
+                            + ", preHit=" + preHitCount
+                            + ", triggered=" + triggeredCount,
+                    null
+            );
         }
     }
 
@@ -5378,7 +5562,15 @@ final class TitleScopeHooks {
         String prevSig = session.lastAppliedSignatureById.get(mediaId);
         if (mutated || !sig.equals(prevSig)) {
             session.lastAppliedSignatureById.put(mediaId, sig);
-            scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+            if (session.isCompose) {
+                handles.refreshComposeStates(mediaId, targetAlias);
+                String primaryId = session.primaryIdByAltId.get(mediaId);
+                if (primaryId != null && !primaryId.equals(mediaId)) {
+                    handles.refreshComposeStates(primaryId, targetAlias);
+                }
+            } else {
+                scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+            }
         }
     }
 
@@ -7534,6 +7726,7 @@ final class TitleScopeHooks {
         final Method mediaRegisterLibraryEntityMethod;
         final Method libEnrichEntitiesMethod;
         final Method libApplyAliasMethod;
+        final Method libRefreshComposeStatesMethod;
         final Method libEntityMediaIdMethod;
         final Method libAttrBindingMediaIdMethod;
         final Method surfaceMarkVisibleMethod;
@@ -7598,6 +7791,7 @@ final class TitleScopeHooks {
                 Method mediaRegisterLibraryEntityMethod,
                 Method libEnrichEntitiesMethod,
                 Method libApplyAliasMethod,
+                Method libRefreshComposeStatesMethod,
                 Method libEntityMediaIdMethod,
                 Method libAttrBindingMediaIdMethod,
                 Method surfaceMarkVisibleMethod,
@@ -7659,6 +7853,7 @@ final class TitleScopeHooks {
             this.mediaRegisterLibraryEntityMethod = mediaRegisterLibraryEntityMethod;
             this.libEnrichEntitiesMethod = libEnrichEntitiesMethod;
             this.libApplyAliasMethod = libApplyAliasMethod;
+            this.libRefreshComposeStatesMethod = libRefreshComposeStatesMethod;
             this.libEntityMediaIdMethod = libEntityMediaIdMethod;
             this.libAttrBindingMediaIdMethod = libAttrBindingMediaIdMethod;
             this.surfaceMarkVisibleMethod = surfaceMarkVisibleMethod;
@@ -7831,6 +8026,7 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(mediaCoord.getClass(), "registerLibraryEntity", 6),
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "enrichEntitiesForResolution", 1),
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "applyAliasToEntityRefs", 2),
+                        AmppReflect.findMethodInHierarchy(libHooks.getClass(), "refreshComposeStates", 2),
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "entityMediaId", 1),
                         AmppReflect.findMethodInHierarchy(libHooks.getClass(), "attributeBindingMediaId", 1),
                         AmppReflect.findMethodInHierarchy(surfRt.getClass(), "markVisible", 1),
@@ -8008,6 +8204,14 @@ final class TitleScopeHooks {
 
         void applyAliasToEntityRefs(String mediaId, Object alias) {
             invokeSafe(libApplyAliasMethod, librarySurfaceHooks, mediaId, alias);
+        }
+
+        int refreshComposeStates(String mediaId, Object alias) {
+            if (librarySurfaceHooks == null || libRefreshComposeStatesMethod == null || isBlank(mediaId)) {
+                return 0;
+            }
+            Object res = invokeSafe(libRefreshComposeStatesMethod, librarySurfaceHooks, mediaId, alias);
+            return res instanceof Integer ? ((Integer) res).intValue() : 0;
         }
 
         boolean hasOriginalMetadata(String mediaId) {
