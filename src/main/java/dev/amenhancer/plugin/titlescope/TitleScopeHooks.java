@@ -121,6 +121,12 @@ final class TitleScopeHooks {
             "com.apple.android.music.library.fragments.LibraryRecentlyAddedFragment";
     private static final String CLS_LIBRARY_FRAGMENT =
             "com.apple.android.music.library.fragments.LibraryFragment";
+    private static final String CLS_LIBRARY_MAIN_EPOXY_CONTROLLER =
+            "com.apple.android.music.library2.LibraryMainContentEpoxyController";
+    private static final String CLS_TYPED5_EPOXY_CONTROLLER =
+            "com.apple.android.music.common.recyclerview.Typed5EpoxyController";
+    private static final String CLS_LIBRARY_ATTRIBUTES =
+            "com.apple.android.music.mediaapi.models.internals.LibraryAttributes";
     private static final String CLS_LIBRARY_DETAILS_VIEW_MODEL =
             "com.apple.android.music.library.LibraryDetailsViewModel";
     private static final String CLS_FAST_SCROLLER =
@@ -174,6 +180,9 @@ final class TitleScopeHooks {
     private static final long LIBRARY_SCAN_DEBOUNCE_MS = 160L;
     private static final long LIBRARY_SCAN_MAX_WAIT_MS = 450L;
     private static final long LIBRARY_REBIND_DEBOUNCE_MS = 120L;
+    private static final int MAX_LIBRARY_EPOXY_RECENT_ITEMS = 80;
+    private static final long LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS = 160L;
+    private static final int MAX_LIBRARY_EPOXY_BRIDGE_RETRIES = 4;
     private static final int MAX_LIBRARY_VISIBLE_CHILDREN = 32;
     private static final int MAX_LIBRARY_BATCH_IDS = 32;
     private static final int MAX_LIBRARY_BRIDGE_RETRIES = 3;
@@ -219,6 +228,7 @@ final class TitleScopeHooks {
     private Method metaGetFormerIdsMethod;
     private Method metaGetCatalogIdsMethod;
     private Method albumLibAttrsGetStoreIdMethod;
+    private Method libAttrsGetCloudIdMethod;
     private Method itemLibAttrsGetAssetAdamIdMethod;
     private Method itemLibAttrsGetPlaybackIdMethod;
     private Method relationshipGetEntitiesMethod;
@@ -268,8 +278,11 @@ final class TitleScopeHooks {
     private Class<?> commonHeaderItemCls;
     private Class<?> modelSongCls;
     private Class<?> modelAlbumCls;
+    private Class<?> modelAlbumCollectionItemCls;
     private Class<?> modelArtistItemCls;
     private Class<?> modelMusicVideoCls;
+    private Method typed5SetDataMethod;
+    private Field[] typed5DataFields;
     private Method albumItemGetCloudIdMethod;
     private Method albumItemGetGenreNameMethod;
     private Method artistItemGetCloudIdMethod;
@@ -355,6 +368,13 @@ final class TitleScopeHooks {
             Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<String, WeakReference<LibraryDetailsSession>> librarySessionByMediaId =
             new ConcurrentHashMap<>();
+
+    // Apple Music 7.1.0 library2 LibraryMainContentEpoxyController recently-added grid tracking
+    private final Map<Object, LibraryEpoxySession> libraryEpoxySessionsByController =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private final ConcurrentHashMap<String, WeakReference<LibraryEpoxySession>> libraryEpoxySessionByMediaId =
+            new ConcurrentHashMap<>();
+    private volatile int libraryEpoxyHookCount = 0;
 
     // Apple Music 7.1.0 library search reverse-lookup handles & state
     private volatile Method svSearchForPatternMethod;
@@ -465,6 +485,24 @@ final class TitleScopeHooks {
                 }
             }
         }
+        List<LibraryEpoxySession> activeEpoxySessions = new ArrayList<>();
+        synchronized (libraryEpoxySessionsByController) {
+            for (LibraryEpoxySession session : libraryEpoxySessionsByController.values()) {
+                if (session != null) {
+                    session.triggeredResolveIds.clear();
+                    session.lastAppliedSignatureById.clear();
+                    activeEpoxySessions.add(session);
+                }
+            }
+        }
+        if (!activeEpoxySessions.isEmpty()) {
+            Handler h = getMainHandler();
+            h.post(() -> {
+                for (LibraryEpoxySession session : activeEpoxySessions) {
+                    reprocessLibraryEpoxySessionFromController(session);
+                }
+            });
+        }
         List<ArtistSortState> states = new ArrayList<>();
         synchronized (artistSortStatesByDbi) {
             states.addAll(artistSortStatesByDbi.values());
@@ -491,6 +529,7 @@ final class TitleScopeHooks {
         installSelfClosingBridgeCapture(amppLoader);
         installCollection2AlbumHooks(amppLoader, hostLoader);
         installLibraryDetailsHooks(hostLoader);
+        installLibraryMainEpoxyHooks(hostLoader);
         installLibraryArtistSortHooks(hostLoader);
         installLibrarySearchHooks(hostLoader);
 
@@ -502,6 +541,7 @@ final class TitleScopeHooks {
                         + ", cache=" + cacheHookCount
                         + ", album=" + albumHookCount
                         + ", lib=" + libraryHookCount
+                        + ", libEpoxy=" + libraryEpoxyHookCount
                         + ", search=" + searchHookCount
                         + ", vdbGet=" + (vdbGetBindingMethod != null)
                         + ", vdbInv=" + (vdbInvalidateAllMethod != null)
@@ -528,6 +568,16 @@ final class TitleScopeHooks {
         }
         librarySessionsByRecyclerView.clear();
         librarySessionByMediaId.clear();
+        List<LibraryEpoxySession> activeEpoxySessions = new ArrayList<>();
+        synchronized (libraryEpoxySessionsByController) {
+            activeEpoxySessions.addAll(libraryEpoxySessionsByController.values());
+            libraryEpoxySessionsByController.clear();
+        }
+        Handler mainHandler = getMainHandler();
+        for (LibraryEpoxySession session : activeEpoxySessions) {
+            cancelLibraryEpoxySession(mainHandler, session);
+        }
+        libraryEpoxySessionByMediaId.clear();
         artistSortStatesByDbi.clear();
         artistSortStatesByDataSource.clear();
         hookedArtistDbiClasses.clear();
@@ -625,6 +675,11 @@ final class TitleScopeHooks {
             albumLibAttrsGetStoreIdMethod = AmppReflect.findMethodInHierarchy(albumLibCls, "getStoreId", 0);
         }
 
+        Class<?> libAttrsCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_ATTRIBUTES);
+        if (libAttrsCls != null) {
+            libAttrsGetCloudIdMethod = AmppReflect.findMethodInHierarchy(libAttrsCls, "getCloudId", 0);
+        }
+
         Class<?> itemLibCls = AmppReflect.loadClassOrNull(hostLoader, CLS_ITEM_LIBRARY_ATTRIBUTES);
         if (itemLibCls != null) {
             itemLibAttrsGetAssetAdamIdMethod = AmppReflect.findMethodInHierarchy(itemLibCls, "getAssetAdamId", 0);
@@ -696,8 +751,25 @@ final class TitleScopeHooks {
         modelSongCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_SONG);
         modelAlbumCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ALBUM);
         Class<?> albumCollectionItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ALBUM_COLLECTION_ITEM);
+        modelAlbumCollectionItemCls = albumCollectionItemCls;
         modelArtistItemCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_ARTIST_ITEM);
         modelMusicVideoCls = AmppReflect.loadClassOrNull(hostLoader, CLS_MODEL_MUSIC_VIDEO);
+
+        Class<?> typed5Cls = AmppReflect.loadClassOrNull(hostLoader, CLS_TYPED5_EPOXY_CONTROLLER);
+        if (typed5Cls != null) {
+            typed5SetDataMethod = AmppReflect.findMethodInHierarchy(typed5Cls, "setData", 5);
+            Field[] fields = new Field[5];
+            boolean allPresent = true;
+            for (int i = 0; i < 5; i++) {
+                fields[i] = AmppReflect.findFieldInHierarchy(typed5Cls, "data" + (i + 1));
+                if (fields[i] == null) {
+                    allPresent = false;
+                }
+            }
+            if (allPresent) {
+                typed5DataFields = fields;
+            }
+        }
 
         if (albumCollectionItemCls != null) {
             albumItemGetCloudIdMethod = AmppReflect.findMethodInHierarchy(albumCollectionItemCls, "getCloudId", 0);
@@ -1908,6 +1980,12 @@ final class TitleScopeHooks {
         }
 
         String inferredAlbumLang = cfg.inferOriginalLanguage(genres, isrcs);
+        if (inferredAlbumLang == null && fallbackTrackAlias != null) {
+            String trackLang = AmppReflect.getStringFieldFast(aliasLanguageField, fallbackTrackAlias);
+            if (!isBlank(trackLang) && cfg.isLanguageAllowed(trackLang)) {
+                inferredAlbumLang = trackLang.trim();
+            }
+        }
         boolean westernAlbumCandidate = cfg.allowEnglish
                 && !hasCjkOrAsianGenre(null, genres)
                 && !ScopeConfig.containsKana(albumName)
@@ -2594,6 +2672,13 @@ final class TitleScopeHooks {
         if (mediaEntityGetLibraryAttributesMethod != null) {
             Object libAttrs = invokeSafe(mediaEntityGetLibraryAttributesMethod, entity);
             if (libAttrs != null) {
+                if (libAttrsGetCloudIdMethod != null
+                        && libAttrsGetCloudIdMethod.getDeclaringClass().isInstance(libAttrs)) {
+                    Object cloudId = invokeSafe(libAttrsGetCloudIdMethod, libAttrs);
+                    if (cloudId instanceof String) {
+                        addPositiveId(out, (String) cloudId, primaryId);
+                    }
+                }
                 if (albumLibAttrsGetStoreIdMethod != null
                         && albumLibAttrsGetStoreIdMethod.getDeclaringClass().isInstance(libAttrs)) {
                     Object storeId = invokeSafe(albumLibAttrsGetStoreIdMethod, libAttrs);
@@ -2774,6 +2859,15 @@ final class TitleScopeHooks {
                 }
             }
         }
+        Object memAlbum = handles.cachedOriginalEntityInMemory(handles.localizedEntityAlbum, primaryId, altIds);
+        if (memAlbum != null && isAliasObjectAllowedFast(cfg, memAlbum)) {
+            if (aliasHasAlbumTitle(memAlbum)) {
+                return memAlbum;
+            }
+            if (fallbackArtistOnly == null) {
+                fallbackArtistOnly = memAlbum;
+            }
+        }
         return fallbackArtistOnly;
     }
 
@@ -2819,38 +2913,52 @@ final class TitleScopeHooks {
         if (entity == null) {
             return null;
         }
+        String persistentStr = null;
+        if (mediaEntityGetPersistentIdMethod != null) {
+            Object pObj = invokeSafe(mediaEntityGetPersistentIdMethod, entity);
+            if (pObj instanceof Long && ((Long) pObj).longValue() > 0L) {
+                persistentStr = String.valueOf(pObj);
+            }
+        }
         Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
         String id = handles != null ? handles.entityCatalogId(entity, attrs) : null;
-        if (isPositiveDigits(id)) {
+        if (isCatalogIdCandidate(id, persistentStr)) {
             return id.trim();
         }
         if (mediaEntityCatalogIdMethod != null) {
             Object catId = invokeSafe(mediaEntityCatalogIdMethod, entity);
-            if (catId instanceof String && isPositiveDigits((String) catId)) {
+            if (catId instanceof String && isCatalogIdCandidate((String) catId, persistentStr)) {
                 return ((String) catId).trim();
             }
         }
         Object rawId = invokeSafe(mediaEntityGetIdMethod, entity);
-        if (rawId instanceof String && isPositiveDigits((String) rawId)) {
+        if (rawId instanceof String && isCatalogIdCandidate((String) rawId, persistentStr)) {
             return ((String) rawId).trim();
         }
         if (handles != null) {
             String libId = handles.libraryEntityMediaId(entity);
-            if (libId != null) {
-                return libId;
+            if (isCatalogIdCandidate(libId, persistentStr)) {
+                return libId.trim();
             }
             String attrBindingId = handles.attributeBindingMediaId(attrs);
-            if (attrBindingId != null) {
-                return attrBindingId;
+            if (isCatalogIdCandidate(attrBindingId, persistentStr)) {
+                return attrBindingId.trim();
             }
         }
         if (mediaEntityGetLibraryAttributesMethod != null) {
             Object libAttrs = invokeSafe(mediaEntityGetLibraryAttributesMethod, entity);
             if (libAttrs != null) {
+                if (libAttrsGetCloudIdMethod != null
+                        && libAttrsGetCloudIdMethod.getDeclaringClass().isInstance(libAttrs)) {
+                    Object cloudId = invokeSafe(libAttrsGetCloudIdMethod, libAttrs);
+                    if (cloudId instanceof String && isCatalogIdCandidate((String) cloudId, persistentStr)) {
+                        return ((String) cloudId).trim();
+                    }
+                }
                 if (albumLibAttrsGetStoreIdMethod != null
                         && albumLibAttrsGetStoreIdMethod.getDeclaringClass().isInstance(libAttrs)) {
                     Object storeId = invokeSafe(albumLibAttrsGetStoreIdMethod, libAttrs);
-                    if (storeId instanceof String && isPositiveDigits((String) storeId)) {
+                    if (storeId instanceof String && isCatalogIdCandidate((String) storeId, persistentStr)) {
                         return ((String) storeId).trim();
                     }
                 }
@@ -2858,13 +2966,16 @@ final class TitleScopeHooks {
                         && itemLibAttrsGetAssetAdamIdMethod.getDeclaringClass().isInstance(libAttrs)) {
                     Object adamObj = invokeSafe(itemLibAttrsGetAssetAdamIdMethod, libAttrs);
                     if (adamObj instanceof Long && ((Long) adamObj).longValue() > 0L) {
-                        return String.valueOf(adamObj);
+                        String adamStr = String.valueOf(adamObj);
+                        if (!adamStr.equals(persistentStr)) {
+                            return adamStr;
+                        }
                     }
                 }
                 if (itemLibAttrsGetPlaybackIdMethod != null
                         && itemLibAttrsGetPlaybackIdMethod.getDeclaringClass().isInstance(libAttrs)) {
                     Object pbObj = invokeSafe(itemLibAttrsGetPlaybackIdMethod, libAttrs);
-                    if (pbObj instanceof String && isPositiveDigits((String) pbObj)) {
+                    if (pbObj instanceof String && isCatalogIdCandidate((String) pbObj, persistentStr)) {
                         return ((String) pbObj).trim();
                     }
                 }
@@ -2888,6 +2999,7 @@ final class TitleScopeHooks {
         }
         if (cfg.optimizeLibrarySongs) {
             onLibraryOriginalOverrideApplied(handles, cfg, mediaId, alias);
+            onLibraryEpoxyOverrideApplied(handles, cfg, mediaId, alias);
         }
     }
 
@@ -3425,7 +3537,7 @@ final class TitleScopeHooks {
 
             Object alias = handles.effectiveAlias(mediaId);
             boolean isArtistItem = modelArtistItemCls != null && modelArtistItemCls.isInstance(item);
-            boolean isAlbumItem = modelAlbumCls != null && modelAlbumCls.isInstance(item);
+            boolean isAlbumItem = isAlbumLibraryItem(item);
             String rawTitle = rawItemMeta != null ? rawItemMeta[0] : null;
             String rawArtist = rawItemMeta != null && rawItemMeta.length > 1 ? rawItemMeta[1] : null;
             if (alias == null && isArtistItem) {
@@ -3461,7 +3573,8 @@ final class TitleScopeHooks {
             if (!handles.hasOriginalMetadata(mediaId)) {
                 pendingVisibleIds.add(mediaId);
                 if (isAlbumItem && session.directAlbumResolveIds.add(mediaId)) {
-                    Object memAlbum = handles.cachedOriginalEntityInMemory("ENTITY_ALBUM", mediaId);
+                    Object memAlbum = handles.cachedOriginalEntityInMemory(
+                            handles.localizedEntityAlbum, mediaId, null);
                     if (memAlbum != null
                             && isAliasObjectAllowedFast(cfg, memAlbum)
                             && isAllowedForWesternGuard(memAlbum, rawTitle, rawArtist)) {
@@ -3497,7 +3610,15 @@ final class TitleScopeHooks {
                             );
                             libraryTriggerCount.incrementAndGet();
                         } else {
-                            session.directAlbumResolveIds.remove(mediaId);
+                            // Always probe SQLite cache on cold start so previously resolved generic-genre
+                            // albums still restore after app restart without issuing extra network queries.
+                            handles.resetOriginalResolutionState(mediaId);
+                            if (handles.resolveCachedOriginalEntity(
+                                    mediaId, handles.localizedEntityAlbum, false, handles.priorityVisible)) {
+                                libraryTriggerCount.incrementAndGet();
+                            } else {
+                                session.directAlbumResolveIds.remove(mediaId);
+                            }
                         }
                     }
                 }
@@ -3841,6 +3962,14 @@ final class TitleScopeHooks {
         return combined.toArray(new Field[0]);
     }
 
+    private boolean isAlbumLibraryItem(Object item) {
+        if (item == null) {
+            return false;
+        }
+        return (modelAlbumCls != null && modelAlbumCls.isInstance(item))
+                || (modelAlbumCollectionItemCls != null && modelAlbumCollectionItemCls.isInstance(item));
+    }
+
     private boolean isSupportedLibraryItem(Object item) {
         if (item == null) {
             return false;
@@ -3851,7 +3980,7 @@ final class TitleScopeHooks {
         if (modelMusicVideoCls != null && modelMusicVideoCls.isInstance(item)) {
             return true;
         }
-        if (modelAlbumCls != null && modelAlbumCls.isInstance(item)) {
+        if (isAlbumLibraryItem(item)) {
             return true;
         }
         return modelArtistItemCls != null && modelArtistItemCls.isInstance(item);
@@ -3975,7 +4104,7 @@ final class TitleScopeHooks {
             if (!isBlank(artist)) {
                 invokeSafe(itemSetArtistNameMethod, item, artist);
             }
-        } else if (modelAlbumCls != null && modelAlbumCls.isInstance(item)) {
+        } else if (isAlbumLibraryItem(item)) {
             String targetAlbumTitle = !isBlank(album) ? album : title;
             if (!isBlank(targetAlbumTitle)) {
                 invokeSafe(itemSetTitleMethod, item, targetAlbumTitle);
@@ -4808,6 +4937,627 @@ final class TitleScopeHooks {
         }
     }
 
+    private static final class LibraryEpoxySession {
+        final WeakReference<Object> controllerRef;
+        final Map<String, List<WeakReference<Object>>> entitiesById = new ConcurrentHashMap<>();
+        final Map<String, String[]> rawMetaById = new ConcurrentHashMap<>();
+        final Map<String, String> entityKindById = new ConcurrentHashMap<>();
+        final Map<String, String> lastAppliedSignatureById = new ConcurrentHashMap<>();
+        final Set<String> triggeredResolveIds = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean rebuildScheduled = new AtomicBoolean(false);
+        volatile Runnable pendingRebuildRunnable = null;
+        volatile int bridgeRetryCount = 0;
+
+        LibraryEpoxySession(Object controller) {
+            this.controllerRef = new WeakReference<>(controller);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4c. Apple Music 7.1.0-1635 library2 LibraryMainContentEpoxyController Grid
+    // -------------------------------------------------------------------------
+
+    static String formatOriginalEntityCacheKey(String entityKind, String mediaId) {
+        if (isBlank(entityKind) || isBlank(mediaId)) {
+            return null;
+        }
+        String norm = entityKind.trim().toUpperCase(Locale.ROOT);
+        String trimmedId = mediaId.trim();
+        if ("SONG".equals(norm) || "ENTITY_SONG".equals(norm)) {
+            return "V2:ENTITY_SONG:" + trimmedId;
+        }
+        if ("VERIFIED_SONG".equals(norm)) {
+            return "V2:VERIFIED_SONG:" + trimmedId;
+        }
+        if ("ALBUM".equals(norm) || "ENTITY_ALBUM".equals(norm)) {
+            return "V2:ALBUM:" + trimmedId;
+        }
+        if ("ARTIST".equals(norm) || "ENTITY_ARTIST".equals(norm)) {
+            return "V2:ARTIST:" + trimmedId;
+        }
+        return "V2:" + norm + ":" + trimmedId;
+    }
+
+    static String classifyLibraryRecentEntityKind(String entityType) {
+        if (isBlank(entityType)) {
+            return null;
+        }
+        String lower = entityType.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("album")) {
+            return "ALBUM";
+        }
+        if (lower.contains("artist")) {
+            return "ARTIST";
+        }
+        if (lower.contains("song") || lower.contains("music-video") || lower.contains("music_video")) {
+            return "SONG";
+        }
+        return null;
+    }
+
+    private void installLibraryMainEpoxyHooks(ClassLoader hostLoader) {
+        Class<?> ctrlCls = AmppReflect.loadClassOrNull(hostLoader, CLS_LIBRARY_MAIN_EPOXY_CONTROLLER);
+        if (ctrlCls == null) {
+            context.log("library epoxy: LibraryMainContentEpoxyController not found", null);
+            return;
+        }
+        List<Method> buildMethods = AmppReflect.findMethods(ctrlCls, "buildModels", 5);
+        if (buildMethods.isEmpty()) {
+            context.log("library epoxy: buildModels(5) not found", null);
+            return;
+        }
+        for (Method buildMethod : buildMethods) {
+            if (registerObserve(buildMethod, new PluginObserver() {
+                @Override
+                public void before(PluginObservation call) {
+                    try {
+                        if (!configRef.get().optimizeLibrarySongs) {
+                            return;
+                        }
+                        Object controller = call.getReceiver();
+                        Object[] args = call.getArguments();
+                        if (controller == null || args == null || args.length < 3 || !(args[2] instanceof Iterable<?>)) {
+                            return;
+                        }
+                        BridgeHandles handles = bridgeHandles;
+                        if (handles == null) {
+                            return;
+                        }
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller);
+                        preApplyLibraryEpoxyAliasesSync(handles, configRef.get(), session, (Iterable<?>) args[2]);
+                    } catch (Throwable err) {
+                        context.log("library epoxy buildModels before error", err);
+                    }
+                }
+
+                @Override
+                public void after(PluginObservation call) {
+                    try {
+                        if (call.getThrowable() != null || !configRef.get().optimizeLibrarySongs) {
+                            return;
+                        }
+                        Object controller = call.getReceiver();
+                        Object[] args = call.getArguments();
+                        if (controller == null || args == null || args.length < 3 || !(args[2] instanceof Iterable<?>)) {
+                            return;
+                        }
+                        List<Object> snapshot = new ArrayList<>();
+                        for (Object entity : (Iterable<?>) args[2]) {
+                            if (entity != null) {
+                                snapshot.add(entity);
+                                if (snapshot.size() >= MAX_LIBRARY_EPOXY_RECENT_ITEMS) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (snapshot.isEmpty()) {
+                            return;
+                        }
+                        LibraryEpoxySession session = getOrCreateLibraryEpoxySession(controller);
+                        getMainHandler().post(() -> {
+                            try {
+                                processLibraryEpoxyRecentItems(session, snapshot);
+                            } catch (Throwable err) {
+                                context.log("library epoxy process error", err);
+                            }
+                        });
+                    } catch (Throwable err) {
+                        context.log("library epoxy buildModels after error", err);
+                    }
+                }
+            })) {
+                libraryEpoxyHookCount++;
+                libraryHookCount++;
+            }
+        }
+    }
+
+    private LibraryEpoxySession getOrCreateLibraryEpoxySession(Object controller) {
+        synchronized (libraryEpoxySessionsByController) {
+            LibraryEpoxySession existing = libraryEpoxySessionsByController.get(controller);
+            if (existing != null) {
+                return existing;
+            }
+            LibraryEpoxySession created = new LibraryEpoxySession(controller);
+            libraryEpoxySessionsByController.put(controller, created);
+            return created;
+        }
+    }
+
+    private void cancelLibraryEpoxySession(Handler handler, LibraryEpoxySession session) {
+        if (session == null) {
+            return;
+        }
+        session.rebuildScheduled.set(false);
+        Runnable pending = session.pendingRebuildRunnable;
+        session.pendingRebuildRunnable = null;
+        if (pending != null && handler != null) {
+            handler.removeCallbacks(pending);
+        }
+    }
+
+    private void reprocessLibraryEpoxySessionFromController(LibraryEpoxySession session) {
+        if (session == null || !configRef.get().optimizeLibrarySongs) {
+            return;
+        }
+        Object controller = session.controllerRef.get();
+        if (controller == null || typed5DataFields == null || typed5DataFields.length < 3) {
+            return;
+        }
+        Object data3 = AmppReflect.getFieldFast(typed5DataFields[2], controller);
+        if (!(data3 instanceof Iterable<?>)) {
+            return;
+        }
+        List<Object> snapshot = new ArrayList<>();
+        for (Object entity : (Iterable<?>) data3) {
+            if (entity != null) {
+                snapshot.add(entity);
+                if (snapshot.size() >= MAX_LIBRARY_EPOXY_RECENT_ITEMS) {
+                    break;
+                }
+            }
+        }
+        if (!snapshot.isEmpty()) {
+            processLibraryEpoxyRecentItems(session, snapshot);
+        }
+    }
+
+    private void preApplyLibraryEpoxyAliasesSync(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            LibraryEpoxySession session,
+            Iterable<?> recentItems
+    ) {
+        int visited = 0;
+        for (Object entity : recentItems) {
+            if (entity == null) {
+                continue;
+            }
+            if (++visited > MAX_LIBRARY_EPOXY_RECENT_ITEMS) {
+                break;
+            }
+            String kind = classifyLibraryRecentEntityKind(invokeString(mediaEntityGetTypeMethod, entity));
+            if (kind == null) {
+                continue;
+            }
+            Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+            if (attrs == null) {
+                continue;
+            }
+            String mediaId = resolveEntityMediaId(handles, entity);
+            if (mediaId == null) {
+                continue;
+            }
+            String[] raw = captureRecentEntityRawMeta(handles, session, mediaId, attrs);
+            String rawTitle = raw != null ? raw[0] : null;
+            String rawArtist = raw != null ? raw[1] : null;
+            Set<String> altIds = collectAlternateEntityMediaIds(handles, entity, mediaId);
+            Object alias = lookupInMemoryRecentAlias(handles, cfg, mediaId, altIds, kind, rawTitle, rawArtist);
+            if (alias != null) {
+                if (applyAliasToRecentEntity(entity, alias, kind)) {
+                    session.lastAppliedSignatureById.put(mediaId, aliasSignature(alias));
+                }
+            }
+        }
+    }
+
+    private void processLibraryEpoxyRecentItems(LibraryEpoxySession session, List<Object> snapshot) {
+        ScopeConfig cfg = configRef.get();
+        if (session == null || snapshot == null || snapshot.isEmpty() || !cfg.optimizeLibrarySongs) {
+            return;
+        }
+        Object controller = session.controllerRef.get();
+        if (controller == null) {
+            return;
+        }
+        BridgeHandles handles = bridgeHandles;
+        if (handles == null) {
+            if (session.bridgeRetryCount < MAX_LIBRARY_EPOXY_BRIDGE_RETRIES) {
+                session.bridgeRetryCount++;
+                getMainHandler().postDelayed(() -> {
+                    try {
+                        processLibraryEpoxyRecentItems(session, snapshot);
+                    } catch (Throwable ignored) {
+                    }
+                }, 400L);
+            }
+            return;
+        }
+        session.bridgeRetryCount = 0;
+
+        WeakReference<LibraryEpoxySession> sessionRef = new WeakReference<>(session);
+        List<String> visibleIds = new ArrayList<>();
+        List<String> songIdsToSchedule = new ArrayList<>();
+        boolean anyMutated = false;
+
+        for (Object entity : snapshot) {
+            if (entity == null) {
+                continue;
+            }
+            String kind = classifyLibraryRecentEntityKind(invokeString(mediaEntityGetTypeMethod, entity));
+            if (kind == null) {
+                continue;
+            }
+            Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+            if (attrs == null) {
+                continue;
+            }
+            String mediaId = resolveEntityMediaId(handles, entity);
+            if (mediaId == null) {
+                continue;
+            }
+
+            Set<String> altIds = collectAlternateEntityMediaIds(handles, entity, mediaId);
+            Set<String> allIds = new LinkedHashSet<>();
+            allIds.add(mediaId);
+            allIds.addAll(altIds);
+
+            registerEntityWeakRef(session.entitiesById, mediaId, entity);
+            session.entityKindById.put(mediaId, kind);
+            libraryEpoxySessionByMediaId.put(mediaId, sessionRef);
+            for (String altId : altIds) {
+                libraryEpoxySessionByMediaId.putIfAbsent(altId, sessionRef);
+                // AM++ may fire the override callback with an alternate id (catalog/cloud id),
+                // so the session must be able to find the entity under every known id.
+                registerEntityWeakRef(session.entitiesById, altId, entity);
+                session.entityKindById.putIfAbsent(altId, kind);
+            }
+
+            String[] raw = captureRecentEntityRawMeta(handles, session, mediaId, attrs);
+            if (raw != null) {
+                for (String altId : altIds) {
+                    session.rawMetaById.putIfAbsent(altId, raw);
+                }
+            }
+            String rawTitle = raw != null ? raw[0] : null;
+            String rawArtist = raw != null ? raw[1] : null;
+            String rawAlbum = raw != null ? raw[2] : null;
+
+            if ("ALBUM".equals(kind)) {
+                handles.registerLibraryEntity(mediaId, entity, handles.kindAlbum, attrs, false, true);
+            } else if ("SONG".equals(kind)) {
+                handles.registerLibraryEntity(mediaId, entity, handles.kindSong, attrs, false, true);
+            }
+            handles.mergeLookupIds(mediaId, allIds);
+            handles.markCatalogContent(mediaId);
+
+            Object alias = lookupInMemoryRecentAlias(handles, cfg, mediaId, altIds, kind, rawTitle, rawArtist);
+            if (alias != null) {
+                if (!handles.hasOriginalMetadata(mediaId) && aliasMatchesEntityKind(alias, kind)) {
+                    handles.rememberOriginalMetadata(mediaId, alias, true);
+                }
+                recordAliasInSearchIndex(mediaId, rawTitle, rawArtist, rawAlbum, alias);
+                if (applyAliasToRecentEntity(entity, alias, kind)) {
+                    anyMutated = true;
+                }
+                session.lastAppliedSignatureById.put(mediaId, aliasSignature(alias));
+            }
+
+            if (!handles.hasOriginalMetadata(mediaId) && session.triggeredResolveIds.add(mediaId)) {
+                visibleIds.add(mediaId);
+                if ("ALBUM".equals(kind)) {
+                    String targetLang = handles.lookupKnownOriginalLanguage(null, rawArtist);
+                    if (!isBlank(targetLang) && !cfg.isLanguageAllowed(targetLang)) {
+                        targetLang = null;
+                    }
+                    if (isBlank(targetLang)) {
+                        List<String> genres = new ArrayList<>();
+                        collectAttributesGenres(attrs, genres);
+                        targetLang = cfg.inferAlbumOriginalLanguage(genres, rawTitle, rawArtist);
+                    }
+                    if (!isBlank(targetLang)
+                            && shouldTriggerDirectAlbumFetch(cfg, rawTitle, rawArtist, targetLang)) {
+                        handles.rememberOriginalLanguageForArtist(mediaId, targetLang);
+                        handles.resetOriginalResolutionState(mediaId);
+                        if (handles.resolveOriginalEntityForInApp(
+                                mediaId, handles.localizedEntityAlbum, targetLang, false, handles.priorityVisible)) {
+                            libraryTriggerCount.incrementAndGet();
+                        } else {
+                            session.triggeredResolveIds.remove(mediaId);
+                        }
+                    } else {
+                        // Read persisted SQLite V2:ALBUM entry asynchronously without blind catalog requests.
+                        handles.resetOriginalResolutionState(mediaId);
+                        if (handles.resolveCachedOriginalEntity(
+                                mediaId, handles.localizedEntityAlbum, false, handles.priorityVisible)) {
+                            libraryTriggerCount.incrementAndGet();
+                        } else {
+                            session.triggeredResolveIds.remove(mediaId);
+                        }
+                    }
+                } else if ("SONG".equals(kind)) {
+                    songIdsToSchedule.add(mediaId);
+                } else if ("ARTIST".equals(kind)) {
+                    handles.resetOriginalResolutionState(mediaId);
+                    String artistLang = handles.lookupKnownOriginalLanguage(
+                            mediaId, !isBlank(rawArtist) ? rawArtist : rawTitle);
+                    boolean invoked;
+                    if (!isBlank(artistLang) && cfg.isLanguageAllowed(artistLang)) {
+                        invoked = handles.resolveOriginalEntityForInApp(
+                                mediaId, handles.localizedEntityArtist, artistLang, false, handles.priorityVisible);
+                    } else {
+                        invoked = handles.resolveCachedOriginalEntity(
+                                mediaId, handles.localizedEntityArtist, false, handles.priorityVisible);
+                    }
+                    if (invoked) {
+                        libraryTriggerCount.incrementAndGet();
+                    } else {
+                        session.triggeredResolveIds.remove(mediaId);
+                    }
+                }
+            }
+        }
+
+        if (!visibleIds.isEmpty()) {
+            handles.markVisible(visibleIds);
+            handles.enrichLibraryEntitiesForResolution(visibleIds);
+        }
+        if (!songIdsToSchedule.isEmpty()) {
+            handles.schedule(songIdsToSchedule, handles.priorityVisible, handles.modeOriginalFirst);
+            libraryTriggerCount.incrementAndGet();
+        }
+        if (anyMutated) {
+            scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+        }
+    }
+
+    private void onLibraryEpoxyOverrideApplied(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String mediaId,
+            Object alias
+    ) {
+        WeakReference<LibraryEpoxySession> ref = libraryEpoxySessionByMediaId.get(mediaId);
+        if (ref == null) {
+            return;
+        }
+        LibraryEpoxySession session = ref.get();
+        if (session == null || session.controllerRef.get() == null) {
+            return;
+        }
+        Object effective = handles.effectiveAlias(mediaId);
+        Object targetAlias = (effective != null && isAliasObjectAllowedFast(cfg, effective)) ? effective : alias;
+        if (targetAlias == null || !isAliasObjectAllowedFast(cfg, targetAlias)) {
+            return;
+        }
+        String[] raw = session.rawMetaById.get(mediaId);
+        if (raw == null) {
+            raw = handles.accountMetadata(mediaId);
+        }
+        String rawTitle = raw != null ? raw[0] : null;
+        String rawArtist = raw != null && raw.length > 1 ? raw[1] : null;
+        String rawAlbum = raw != null && raw.length > 2 ? raw[2] : null;
+        if (!isAllowedForWesternGuard(targetAlias, rawTitle, rawArtist)) {
+            return;
+        }
+        if (raw != null) {
+            recordAliasInSearchIndex(mediaId, rawTitle, rawArtist, rawAlbum, targetAlias);
+        }
+        String kind = session.entityKindById.get(mediaId);
+        if (kind == null) {
+            kind = "ALBUM";
+        }
+        boolean mutated = false;
+        List<WeakReference<Object>> refs = session.entitiesById.get(mediaId);
+        if (refs != null) {
+            synchronized (refs) {
+                Iterator<WeakReference<Object>> it = refs.iterator();
+                while (it.hasNext()) {
+                    Object entity = it.next().get();
+                    if (entity == null) {
+                        it.remove();
+                        continue;
+                    }
+                    if (applyAliasToRecentEntity(entity, targetAlias, kind)) {
+                        mutated = true;
+                    }
+                }
+            }
+        }
+        String sig = aliasSignature(targetAlias);
+        String prevSig = session.lastAppliedSignatureById.get(mediaId);
+        if (mutated || !sig.equals(prevSig)) {
+            session.lastAppliedSignatureById.put(mediaId, sig);
+            scheduleLibraryEpoxyRebuild(session, LIBRARY_EPOXY_REBUILD_DEBOUNCE_MS);
+        }
+    }
+
+    private void scheduleLibraryEpoxyRebuild(LibraryEpoxySession session, long delayMs) {
+        if (session == null || typed5SetDataMethod == null || typed5DataFields == null) {
+            return;
+        }
+        if (!session.rebuildScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        Runnable task = () -> {
+            session.rebuildScheduled.set(false);
+            session.pendingRebuildRunnable = null;
+            Object controller = session.controllerRef.get();
+            if (controller == null || !configRef.get().optimizeLibrarySongs) {
+                return;
+            }
+            Field[] fields = typed5DataFields;
+            if (fields == null || fields.length < 5) {
+                return;
+            }
+            try {
+                Object d1 = AmppReflect.getFieldFast(fields[0], controller);
+                Object d2 = AmppReflect.getFieldFast(fields[1], controller);
+                Object d3 = AmppReflect.getFieldFast(fields[2], controller);
+                Object d4 = AmppReflect.getFieldFast(fields[3], controller);
+                Object d5 = AmppReflect.getFieldFast(fields[4], controller);
+                if (d3 == null) {
+                    return;
+                }
+                // Typed5EpoxyController.requestModelBuild() throws unless called through setData().
+                typed5SetDataMethod.invoke(controller, d1, d2, d3, d4, d5);
+                libraryTriggerCount.incrementAndGet();
+            } catch (Throwable err) {
+                context.log("library epoxy setData rebuild error", err);
+            }
+        };
+        session.pendingRebuildRunnable = task;
+        getMainHandler().postDelayed(task, delayMs);
+    }
+
+    private static void registerEntityWeakRef(
+            Map<String, List<WeakReference<Object>>> map,
+            String mediaId,
+            Object entity
+    ) {
+        List<WeakReference<Object>> list = map.computeIfAbsent(
+                mediaId, k -> Collections.synchronizedList(new ArrayList<>()));
+        synchronized (list) {
+            Iterator<WeakReference<Object>> it = list.iterator();
+            while (it.hasNext()) {
+                Object existing = it.next().get();
+                if (existing == null) {
+                    it.remove();
+                } else if (existing == entity) {
+                    return;
+                }
+            }
+            list.add(new WeakReference<>(entity));
+        }
+    }
+
+    private String[] captureRecentEntityRawMeta(
+            BridgeHandles handles,
+            LibraryEpoxySession session,
+            String mediaId,
+            Object attrs
+    ) {
+        String[] existing = session.rawMetaById.get(mediaId);
+        if (existing != null) {
+            return existing;
+        }
+        String[] snap = handles.attributeSnapshot(attrs);
+        String[] acc = handles.accountMetadata(mediaId);
+        String rawTitle = firstNonBlank(
+                snap != null ? snap[0] : null,
+                acc != null ? acc[0] : null,
+                invokeString(attributesGetNameMethod, attrs)
+        );
+        String rawArtist = firstNonBlank(
+                snap != null ? snap[1] : null,
+                acc != null ? acc[1] : null,
+                invokeString(attributesGetArtistNameMethod, attrs)
+        );
+        String rawAlbum = firstNonBlank(
+                snap != null ? snap[2] : null,
+                invokeString(attributesGetAlbumNameMethod, attrs),
+                null
+        );
+        if (isBlank(rawTitle) && isBlank(rawArtist) && isBlank(rawAlbum)) {
+            return null;
+        }
+        String[] created = new String[]{rawTitle, rawArtist, rawAlbum};
+        String[] prev = session.rawMetaById.putIfAbsent(mediaId, created);
+        return prev != null ? prev : created;
+    }
+
+    private Object lookupInMemoryRecentAlias(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String mediaId,
+            Collection<String> altIds,
+            String kind,
+            String rawTitle,
+            String rawArtist
+    ) {
+        Object candidate = null;
+        if ("ALBUM".equals(kind)) {
+            candidate = lookupCachedAlbumAlias(handles, cfg, mediaId, altIds, true);
+        } else if ("SONG".equals(kind)) {
+            candidate = lookupCachedSongAlias(handles, cfg, mediaId, altIds, null, null, rawTitle, true, false);
+        } else if ("ARTIST".equals(kind)) {
+            candidate = handles.originalMetadata(mediaId);
+            if (candidate == null || !isAliasObjectAllowedFast(cfg, candidate)) {
+                candidate = handles.effectiveAlias(mediaId);
+            }
+            if (candidate == null || !isAliasObjectAllowedFast(cfg, candidate)) {
+                candidate = handles.lookupSharedOriginalArtistAlias(
+                        mediaId, !isBlank(rawArtist) ? rawArtist : rawTitle);
+            }
+            if (candidate == null || !isAliasObjectAllowedFast(cfg, candidate)) {
+                candidate = handles.cachedOriginalEntityInMemory(handles.localizedEntityArtist, mediaId, altIds);
+            }
+        }
+        if (candidate != null
+                && isAliasObjectAllowedFast(cfg, candidate)
+                && isAllowedForWesternGuard(candidate, rawTitle, rawArtist)) {
+            return candidate;
+        }
+        return null;
+    }
+
+    private boolean aliasMatchesEntityKind(Object alias, String kind) {
+        if (alias == null || kind == null) {
+            return false;
+        }
+        if ("ALBUM".equals(kind)) {
+            return aliasHasAlbumTitle(alias);
+        }
+        if ("ARTIST".equals(kind)) {
+            return !isBlank(AmppReflect.getStringFieldFast(aliasArtistField, alias))
+                    || !isBlank(AmppReflect.getStringFieldFast(aliasTitleField, alias));
+        }
+        return aliasHasSongTitle(alias);
+    }
+
+    private boolean applyAliasToRecentEntity(Object entity, Object alias, String kind) {
+        if ("ARTIST".equals(kind)) {
+            Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+            if (attrs == null || alias == null) {
+                return false;
+            }
+            String artist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+            if (isBlank(artist)) {
+                artist = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+            }
+            if (isBlank(artist)) {
+                return false;
+            }
+            boolean changed = false;
+            if (attributesSetNameMethod != null) {
+                Object curName = invokeSafe(attributesGetNameMethod, attrs);
+                if (!artist.equals(curName)) {
+                    invokeSafe(attributesSetNameMethod, attrs, artist);
+                    changed = true;
+                }
+            }
+            if (attributesSetArtistNameMethod != null) {
+                Object curArtist = invokeSafe(attributesGetArtistNameMethod, attrs);
+                if (!artist.equals(curArtist)) {
+                    invokeSafe(attributesSetArtistNameMethod, attrs, artist);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        return applyAliasToEntityAttributes(entity, alias, "ALBUM".equals(kind));
+    }
+
     // -------------------------------------------------------------------------
     // 4b. Apple Music 7.1.0-1635 Library Artists Dynamic Re-sorting
     // -------------------------------------------------------------------------
@@ -5579,7 +6329,8 @@ final class TitleScopeHooks {
                 return resolved;
             }
             if (isPositiveDigits(catalogId)) {
-                Object memArtist = handles.cachedOriginalEntityInMemory("ENTITY_ARTIST", catalogId);
+                Object memArtist = handles.cachedOriginalEntityInMemory(
+                        handles.localizedEntityArtist, catalogId, null);
                 resolved = extractAllowedArtistName(cfg, memArtist, rawName);
                 if (!isBlank(resolved)) {
                     return resolved;
@@ -6816,11 +7567,14 @@ final class TitleScopeHooks {
 
         final Object catalogResolver;
         final Method catalogCachedArtistRegionMethod;
+        final Method catalogCachedOriginalEntityMethod;
+        final Method resResolveCachedOriginalEntityMethod;
         final Object priorityActivePage;
         final Object priorityVisible;
         final Object modeOriginalFirst;
         final Object kindSong;
         final Object kindAlbum;
+        final Object localizedEntitySong;
         final Object localizedEntityAlbum;
         final Object localizedEntityArtist;
 
@@ -6875,11 +7629,14 @@ final class TitleScopeHooks {
                 Field snapshotAlbumField,
                 Object catalogResolver,
                 Method catalogCachedArtistRegionMethod,
+                Method catalogCachedOriginalEntityMethod,
+                Method resResolveCachedOriginalEntityMethod,
                 Object priorityActivePage,
                 Object priorityVisible,
                 Object modeOriginalFirst,
                 Object kindSong,
                 Object kindAlbum,
+                Object localizedEntitySong,
                 Object localizedEntityAlbum,
                 Object localizedEntityArtist
         ) {
@@ -6933,11 +7690,14 @@ final class TitleScopeHooks {
             this.snapshotAlbumField = snapshotAlbumField;
             this.catalogResolver = catalogResolver;
             this.catalogCachedArtistRegionMethod = catalogCachedArtistRegionMethod;
+            this.catalogCachedOriginalEntityMethod = catalogCachedOriginalEntityMethod;
+            this.resResolveCachedOriginalEntityMethod = resResolveCachedOriginalEntityMethod;
             this.priorityActivePage = priorityActivePage;
             this.priorityVisible = priorityVisible;
             this.modeOriginalFirst = modeOriginalFirst;
             this.kindSong = kindSong;
             this.kindAlbum = kindAlbum;
+            this.localizedEntitySong = localizedEntitySong;
             this.localizedEntityAlbum = localizedEntityAlbum;
             this.localizedEntityArtist = localizedEntityArtist;
         }
@@ -7104,11 +7864,16 @@ final class TitleScopeHooks {
                         resolverObj != null
                                 ? AmppReflect.findMethodInHierarchy(resolverObj.getClass(), "cachedOriginalArtistRegion", 1)
                                 : null,
+                        resolverObj != null
+                                ? AmppReflect.findMethodInHierarchy(resolverObj.getClass(), "cachedOriginalEntity", 3)
+                                : null,
+                        AmppReflect.findMethodInHierarchy(resCoord.getClass(), "resolveCachedOriginalEntity", 4),
                         AmppReflect.enumConstant(prioCls, "ACTIVE_PAGE"),
                         AmppReflect.enumConstant(prioCls, "VISIBLE"),
                         AmppReflect.enumConstant(modeCls, "ORIGINAL_FIRST"),
                         AmppReflect.enumConstant(kindCls, "SONG"),
                         AmppReflect.enumConstant(kindCls, "ALBUM"),
+                        AmppReflect.enumConstant(entityTypeCls, "SONG"),
                         AmppReflect.enumConstant(entityTypeCls, "ALBUM"),
                         AmppReflect.enumConstant(entityTypeCls, "ARTIST")
                 );
@@ -7346,18 +8111,72 @@ final class TitleScopeHooks {
             invokeSafe(resRememberLangMethod, resolutionCoordinator, mediaId, language);
         }
 
-        Object cachedOriginalEntityInMemory(String entityPrefix, String mediaId) {
+        Object cachedOriginalEntityInMemory(String entityKind, String mediaId) {
             if (persistentOriginalCache == null
                     || originalCacheCachedMethod == null
-                    || isBlank(entityPrefix)
+                    || isBlank(entityKind)
                     || !isPositiveDigits(mediaId)) {
                 return null;
             }
-            return invokeSafe(
-                    originalCacheCachedMethod,
-                    persistentOriginalCache,
-                    "V2:" + entityPrefix.trim() + ":" + mediaId.trim()
+            String key = formatOriginalEntityCacheKey(entityKind, mediaId);
+            if (key == null) {
+                return null;
+            }
+            return invokeSafe(originalCacheCachedMethod, persistentOriginalCache, key);
+        }
+
+        Object cachedOriginalEntityInMemory(
+                Object entityType,
+                String mediaId,
+                Collection<String> lookupIds
+        ) {
+            if (entityType == null || !isPositiveDigits(mediaId)) {
+                return null;
+            }
+            String trimmed = mediaId.trim();
+            if (catalogResolver != null && catalogCachedOriginalEntityMethod != null) {
+                Collection<String> ids = lookupIds != null ? lookupIds : Collections.emptyList();
+                Object viaResolver = invokeSafe(
+                        catalogCachedOriginalEntityMethod, catalogResolver, trimmed, entityType, ids);
+                if (viaResolver != null) {
+                    return viaResolver;
+                }
+            }
+            if (entityType instanceof Enum<?>) {
+                String name = ((Enum<?>) entityType).name();
+                if ("SONG".equals(name)) {
+                    Object verified = cachedOriginalEntityInMemory("VERIFIED_SONG", trimmed);
+                    if (verified != null) {
+                        return verified;
+                    }
+                }
+                return cachedOriginalEntityInMemory(name, trimmed);
+            }
+            return null;
+        }
+
+        boolean resolveCachedOriginalEntity(
+                String mediaId,
+                Object entityType,
+                boolean preBind,
+                Object priority
+        ) {
+            if (resResolveCachedOriginalEntityMethod == null
+                    || resolutionCoordinator == null
+                    || entityType == null
+                    || !isPositiveDigits(mediaId)
+                    || priority == null) {
+                return false;
+            }
+            invokeSafe(
+                    resResolveCachedOriginalEntityMethod,
+                    resolutionCoordinator,
+                    mediaId.trim(),
+                    entityType,
+                    Boolean.valueOf(preBind),
+                    priority
             );
+            return true;
         }
 
         String lookupKnownOriginalLanguage(String artistId, String rawArtist) {
