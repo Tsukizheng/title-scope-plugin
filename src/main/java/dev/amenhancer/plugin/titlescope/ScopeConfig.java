@@ -427,6 +427,31 @@ public final class ScopeConfig {
         return artistRestored || titleRestored;
     }
 
+    /**
+     * Detects Apple Music international-ID {@code ja-JP} responses that fall back to a
+     * pure-Latin English title (e.g. {@code "Princess Mononoke (Original Soundtrack)"})
+     * when replacing a Han-only localized title (e.g. {@code "幽灵公主动画电影原声带"}).
+     */
+    public static boolean isSuspiciousJapaneseLatinFallback(
+            String language,
+            String aliasTitle,
+            String rawLocalizedTitle
+    ) {
+        if (!isJapaneseLanguage(language)) {
+            return false;
+        }
+        if (rawLocalizedTitle == null || rawLocalizedTitle.trim().isEmpty()) {
+            return false;
+        }
+        if (!containsHan(rawLocalizedTitle) || containsKana(rawLocalizedTitle)) {
+            return false;
+        }
+        if (aliasTitle == null || aliasTitle.trim().isEmpty()) {
+            return false;
+        }
+        return containsLatinLetter(aliasTitle) && !containsCjkKanaOrHangul(aliasTitle);
+    }
+
     public static boolean isConfidentEnglishSongAlias(
             String aliasTitle,
             String aliasArtist,
