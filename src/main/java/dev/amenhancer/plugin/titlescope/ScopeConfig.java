@@ -323,6 +323,24 @@ public final class ScopeConfig {
         return containsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku");
     }
 
+    public static boolean isChineseOrKoreanGenre(String genre) {
+        if (genre == null) {
+            return false;
+        }
+        String norm = genre.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty()) {
+            return false;
+        }
+        return containsAnyMarker(
+                norm,
+                "k-pop", "korean", "韩国", "韓國", "韩语", "韓語",
+                "mandopop", "cantopop", "c-pop", "chinese",
+                "国语", "國語", "华语", "華語", "粤语", "粵語",
+                "中文", "香港", "台湾", "台灣", "中国", "中國",
+                "hong kong", "taiwan"
+        );
+    }
+
     public static boolean containsLatinLetter(String text) {
         if (text == null) {
             return false;
@@ -505,8 +523,10 @@ public final class ScopeConfig {
 
     /**
      * Checks whether a Han-only (no Kana) title should bypass {@link #romajiOnly} so
-     * Chinese-localized Japanese track titles (e.g. "停表错觉", "那个夏天") can be restored
-     * to original Japanese without touching ordinary Chinese songs.
+     * Chinese-localized Japanese track titles (e.g. "停表错觉", "那个夏天") can proceed
+     * to AM++'s catalog identity lookup and be restored when confirmed as Japanese
+     * (by {@code JP} ISRC or Japanese catalog genre), across playlists, playback,
+     * search, home, library, artist, and album pages.
      */
     public boolean shouldProbeJapaneseHanCandidate(
             String title,
@@ -523,7 +543,10 @@ public final class ScopeConfig {
         if (!containsHan(title) || containsKana(title)) {
             return false;
         }
-        return isJapaneseContext || containsKana(artist) || isJapaneseGenre(genre);
+        if (isJapaneseContext || containsKana(artist) || isJapaneseGenre(genre)) {
+            return true;
+        }
+        return !isChineseOrKoreanGenre(genre);
     }
 
     public String inferOriginalLanguage(Collection<String> genres, Collection<String> isrcs) {
