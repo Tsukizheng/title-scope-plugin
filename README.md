@@ -1,10 +1,10 @@
-# 歌曲名修正优化（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
+# 原地区标题增强（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
 
 针对 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）** 编写的 AM++ SDK v2 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
 
 ---
 
-## 核心功能（截至 v1.4.1）
+## 核心功能（截至 v1.4.2）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -93,6 +93,7 @@
 
 ## 版本更新记录
 
+* **v1.4.2**：① 新增**还原日语中文译名**开关（默认开启，需同时开启日语白名单），在命中日语上下文（艺人/专辑含假名、已知日语艺人、`JP` 前缀 ISRC 或日系/动漫流派）时放行纯汉字日语译名（如「停表错觉」「那个夏天」「汤婆婆」等）的原地区还原，同时避免误伤华语歌曲；② 修复插件设置页顶栏折叠与内容穿透重叠问题（优先接入 AM++ 内置 `androidx.core.widget.NestedScrollView` 联动 `MiuixScrollBehavior` 与渐进毛玻璃顶栏，并开启容器裁剪防止内容覆盖状态栏与标题，保留 `PluginSettingsScrollBridge` 回退兼容）；③ 插件更名为**原地区标题增强**（保留原插件 ID `dev.amenhancer.plugin.titlescope`，支持无缝覆盖升级）。
 * **v1.4.1**：① 新增**艺人页与“查看全部”页面自动修正**（适配 Apple Music 7.1.0-1635 `GenericProfileViewModel` 的 `canvas` 嵌套区块、`PathRoomViewModel` 与旧版 `BaseProfileEpoxyController`，覆盖热门歌曲、专辑、单曲/EP、现场、合辑、精选、音乐视频与相似艺人，支持同艺人原地区语言联动与 Compose 原地刷新）；② 完善**资料库主页“最近添加”网格**适配（同时覆盖 `library2` Epoxy 与 `library3` Compose `LibraryComposeContentFragment`，绕过宿主冷启动 12 项截断限制，修正 V2 缓存键 `V2:ALBUM:` / `V2:ARTIST:` 并实现冷启动 SQLite 缓存恢复）。
 * **v1.4.0**：适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）**，新增三项核心增强：① **资料库“最近添加”与资料库主页最近添加网格自动修正**（支持 `getCloudId()` 目录 ID 提取与专辑流派原地区直查）；② **专辑页底部区块自动修正**（覆盖 `more-by-artist`、`you-might-also-like`、`other-versions`、`appears-on`、`related-videos`、`video-extras`、`audio-extras`，同步更新“更多作品”标题并通过版本化 `sortedViews` 触发 Compose 刷新）；③ **资料库-艺人页按修正后艺人名重新排序与首字母分组**（基于 ICU `AlphabeticIndex` / `Collator` 与结构化数据源适配，联动更新分组头与右侧 `FastScroller` 索引栏，新增 `optimizeArtistSorting` 开关）。
 * **v1.3.0**：升级至 **AM++ SDK v2**（`formatVersion: 2`、`apiVersion: 2`，需配合 AM++ v1.7.4+ 使用），适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版）**。将 5 个低频策略 Hook 迁移至 SDK v2 链式拦截（`PluginHooks.intercept`，`PRIORITY_HIGH`，严格遵循单次 `proceed()` 与异常透传）；核心目标缺失时主动抛出 `PluginUnsupportedException`；修复 `AmppReflect` 误匹配 Kotlin `$lambda$` 辅助方法的问题；适配 `AppleMusicProviderRuntime.getMainHandler()` 与 `LibraryDetailsPageFragment` 字段类型查找；优化设置页在平板侧边导航栏与分屏窗口下的自适应宽度测量，并在运行状态中显示 SDK 版本。
