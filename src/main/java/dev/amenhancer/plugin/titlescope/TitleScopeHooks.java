@@ -572,7 +572,7 @@ final class TitleScopeHooks {
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.4.1 (SDK v" + PluginContext.API_VERSION
+                "TitleScopeHooks v1.4.3 (SDK v" + PluginContext.API_VERSION
                         + ") installed total=" + getInstalledHookCount()
                         + " (core=" + corePolicyHookCount
                         + ", lang=" + langHookCount
