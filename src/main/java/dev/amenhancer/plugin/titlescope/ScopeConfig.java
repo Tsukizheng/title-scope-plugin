@@ -452,6 +452,24 @@ public final class ScopeConfig {
         return containsLatinLetter(aliasTitle) && !containsCjkKanaOrHangul(aliasTitle);
     }
 
+    /**
+     * Detects an {@code en-US} / English alias conflicting with a known non-English original
+     * region language (e.g. an old cached {@code en-US} album alias for a confirmed {@code ja-JP}
+     * artist such as Joe Hisaishi / 久石譲).
+     */
+    public static boolean isConflictingEnglishAliasForKnownLanguage(
+            String aliasLanguage,
+            String knownNonEnglishLanguage
+    ) {
+        if (!isEnglishLanguage(aliasLanguage)) {
+            return false;
+        }
+        if (knownNonEnglishLanguage == null || knownNonEnglishLanguage.trim().isEmpty()) {
+            return false;
+        }
+        return !isEnglishLanguage(knownNonEnglishLanguage);
+    }
+
     public static boolean isConfidentEnglishSongAlias(
             String aliasTitle,
             String aliasArtist,
