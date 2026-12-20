@@ -1,17 +1,18 @@
-# 歌曲名修正优化（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
+# 原地区标题增强（[AM++](https://github.com/Zennmn/AM-plus-plus) 插件）
 
 针对 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）** 编写的 AM++ SDK v2 插件，用于在开启 **“歌曲名显示修正 -> 歌曲原地区”** 模式时，精细控制语言/标题修正范围，并解决专辑页、资料库歌曲页与资料库搜索中的修正与刷新问题。
 
 ---
 
-## 核心功能（截至 v1.4.1）
+## 核心功能（截至 v1.4.2）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
    * **默认开启**：`日语 (ja-JP)` 与 `欧美英文原名 (en-US)`；**默认关闭**：韩语、中文、其他非拉丁语系。
    * **欧美英文原名还原（`en-US`）**：可将中文区翻译过的欧美艺人、曲目与专辑名（如“布兰妮·斯皮尔斯” → `Britney Spears`、“艾薇儿” → `Avril Lavigne`、“加州旅馆” → `Hotel California`、“彻夜狂欢舞林帖” → `Animal + Cannibal` 等）还原为英文原名，同时严格按 ISRC、流派与字符集保护中日韩歌曲，避免误伤日语/韩语/华语标题。
 2. **触发条件与缓存过滤**
-   * **仅修正罗马音 / 拉丁标题**：当原账号下标题已包含假名、汉字或谚文时跳过原地区查询，仅处理纯拉丁转写标题（对于开启 `en-US` 还原且无中日韩流派的欧美翻译内容仍会自动放行）。
+   * **仅修正罗马音 / 拉丁标题**：当原账号下标题已包含假名、汉字或谚文时跳过原地区查询，仅处理纯拉丁转写标题（对于开启 `en-US` 还原且无中日韩流派的欧美翻译内容，以及开启“还原日语中文译名”且命中日语上下文的纯汉字标题仍会自动放行）。
+   * **还原日语中文译名**（默认开启，需同时开启 `日语 (ja-JP)`）：针对已被中文区翻译成纯汉字的日语曲目/专辑（如 `きのこ帝国` 专辑中的“停表错觉”“尤里卡”，或日语专辑中的“那个夏天”“汤婆婆”等），在命中日语上下文（艺人/专辑含假名、已知日语艺人、`JP` 前缀 ISRC 或日系/动漫流派）时放行原地区查询，同时避免误伤普通华语歌曲。
    * **过滤已缓存的非白名单结果**：启动及配置变更时自动清理内存中的非白名单语言条目，并拦截 `isAcceptableOriginalAlias`，防止 SQLite 中此前缓存的韩语等非白名单别名继续显示。
 3. **专辑页（`collection2` Compose 专辑页）曲目与底部推荐区块自动修正**
    * 监听 `BaseCollectionViewModel.setData` 与 `apply` 回调，点进专辑页后自动按 `ORIGINAL_FIRST` 触发曲目解析，并在曲目或流派/ISRC 确认语言后联动修正专辑头标题与艺人。
@@ -35,7 +36,7 @@
 在 Apple Music → 设置 → **AM++ 模块设置** → **插件** → 点击本插件右侧设置图标，可随时调整：
 
 * **原地区修正语言范围**：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`
-* **触发条件与缓存过滤**：`仅修正罗马音 / 拉丁标题`、`过滤已缓存的非白名单结果`
+* **触发条件与缓存过滤**：`仅修正罗马音 / 拉丁标题`、`还原日语中文译名`、`过滤已缓存的非白名单结果`
 * **页面自动修正优化**：`优化原地区模式下专辑页自动修正`、`优化资料库列表与最近添加自动修正`、`按修正后艺人名重新排序与分组`、`支持搜索修正后的资料库名称`
 
 页面底部会实时显示宿主版本（含 SDK 版本）、桥接状态、各类 Hook 挂载数量，以及拦截次数、专辑/资料库触发次数与搜索索引统计。
@@ -92,6 +93,7 @@
 
 ## 版本更新记录
 
+* **v1.4.2**：① 新增**还原日语中文译名**开关（默认开启，需同时开启日语白名单），在命中日语上下文（艺人/专辑含假名、已知日语艺人、`JP` 前缀 ISRC 或日系/动漫流派）时放行纯汉字日语译名（如「停表错觉」「那个夏天」「汤婆婆」等）的原地区还原，同时避免误伤华语歌曲；② 修复插件设置页顶栏折叠与内容穿透重叠问题（优先接入 AM++ 内置 `androidx.core.widget.NestedScrollView` 联动 `MiuixScrollBehavior` 与渐进毛玻璃顶栏，并开启容器裁剪防止内容覆盖状态栏与标题，保留 `PluginSettingsScrollBridge` 回退兼容）；③ 插件更名为**原地区标题增强**（保留原插件 ID `dev.amenhancer.plugin.titlescope`，支持无缝覆盖升级）。
 * **v1.4.1**：① 新增**艺人页与“查看全部”页面自动修正**（适配 Apple Music 7.1.0-1635 `GenericProfileViewModel` 的 `canvas` 嵌套区块、`PathRoomViewModel` 与旧版 `BaseProfileEpoxyController`，覆盖热门歌曲、专辑、单曲/EP、现场、合辑、精选、音乐视频与相似艺人，支持同艺人原地区语言联动与 Compose 原地刷新）；② 完善**资料库主页“最近添加”网格**适配（同时覆盖 `library2` Epoxy 与 `library3` Compose `LibraryComposeContentFragment`，绕过宿主冷启动 12 项截断限制，修正 V2 缓存键 `V2:ALBUM:` / `V2:ARTIST:` 并实现冷启动 SQLite 缓存恢复）。
 * **v1.4.0**：适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）**，新增三项核心增强：① **资料库“最近添加”与资料库主页最近添加网格自动修正**（支持 `getCloudId()` 目录 ID 提取与专辑流派原地区直查）；② **专辑页底部区块自动修正**（覆盖 `more-by-artist`、`you-might-also-like`、`other-versions`、`appears-on`、`related-videos`、`video-extras`、`audio-extras`，同步更新“更多作品”标题并通过版本化 `sortedViews` 触发 Compose 刷新）；③ **资料库-艺人页按修正后艺人名重新排序与首字母分组**（基于 ICU `AlphabeticIndex` / `Collator` 与结构化数据源适配，联动更新分组头与右侧 `FastScroller` 索引栏，新增 `optimizeArtistSorting` 开关）。
 * **v1.3.0**：升级至 **AM++ SDK v2**（`formatVersion: 2`、`apiVersion: 2`，需配合 AM++ v1.7.4+ 使用），适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版）**。将 5 个低频策略 Hook 迁移至 SDK v2 链式拦截（`PluginHooks.intercept`，`PRIORITY_HIGH`，严格遵循单次 `proceed()` 与异常透传）；核心目标缺失时主动抛出 `PluginUnsupportedException`；修复 `AmppReflect` 误匹配 Kotlin `$lambda$` 辅助方法的问题；适配 `AppleMusicProviderRuntime.getMainHandler()` 与 `LibraryDetailsPageFragment` 字段类型查找；优化设置页在平板侧边导航栏与分屏窗口下的自适应宽度测量，并在运行状态中显示 SDK 版本。

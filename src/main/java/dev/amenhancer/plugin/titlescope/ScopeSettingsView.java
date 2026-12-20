@@ -24,8 +24,12 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import dev.amenhancer.plugin.api.PluginContext;
+import dev.amenhancer.plugin.api.PluginSettingsSession;
 
 import java.io.File;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -122,25 +126,48 @@ final class ScopeSettingsView {
         }
     }
 
+    static PluginSettingsSession createSession(
+            Context uiContext,
+            PluginContext runtime,
+            AtomicReference<ScopeConfig> configRef,
+            TitleScopeHooks hooks
+    ) {
+        ScrollContainer scroll = createScrollContainer(uiContext, runtime);
+        View view = buildSettingsView(uiContext, runtime, configRef, hooks, scroll.view);
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        return new PluginSettingsSession() {
+            @Override
+            public View getView() {
+                return view;
+            }
+
+            @Override
+            public void close() {
+                if (closed.compareAndSet(false, true) && scroll.closeAction != null) {
+                    scroll.closeAction.run();
+                }
+            }
+        };
+    }
+
     static View create(
             Context uiContext,
             PluginContext runtime,
             AtomicReference<ScopeConfig> configRef,
             TitleScopeHooks hooks
     ) {
-        MiuixPalette palette = MiuixPalette.of(isNightMode(uiContext));
+        ScrollContainer scroll = createScrollContainer(uiContext, runtime);
+        return buildSettingsView(uiContext, runtime, configRef, hooks, scroll.view);
+    }
 
-        ScrollView scrollView = new ScrollView(uiContext);
-        scrollView.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-        ));
-        scrollView.setNestedScrollingEnabled(true);
-        // Inherit the host MiuixTheme surface color seamlessly.
-        scrollView.setBackgroundColor(Color.TRANSPARENT);
-        scrollView.setFillViewport(true);
-        scrollView.setVerticalScrollBarEnabled(false);
-        scrollView.setClipToPadding(false);
+    private static View buildSettingsView(
+            Context uiContext,
+            PluginContext runtime,
+            AtomicReference<ScopeConfig> configRef,
+            TitleScopeHooks hooks,
+            FrameLayout scrollContainer
+    ) {
+        MiuixPalette palette = MiuixPalette.of(isNightMode(uiContext));
 
         FrameLayout centerWrapper = new FrameLayout(uiContext);
         centerWrapper.setLayoutParams(new ViewGroup.LayoutParams(
@@ -160,7 +187,7 @@ final class ScopeSettingsView {
                 Gravity.CENTER_HORIZONTAL
         );
         centerWrapper.addView(contentColumn, colParams);
-        scrollView.addView(centerWrapper);
+        scrollContainer.addView(centerWrapper);
 
         // Top notice card (matches AM++ EmbeddedPluginManagementPage)
         LinearLayout noticeCard = createCard(uiContext, palette.card);
@@ -242,6 +269,16 @@ final class ScopeSettingsView {
                 configRef.get().romajiOnly,
                 palette,
                 checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withRomajiOnly(checked))
+        );
+        addDivider(uiContext, filterCard, palette.divider);
+        addSwitchRow(
+                uiContext,
+                filterCard,
+                "还原日语中文译名",
+                "仅修正罗马音开启时，对确认为日语来源的中文译名（ISRC 为 JP、艺人/专辑含假名、已知日语艺人或日语流派）仍还原为日文原名，不影响华语歌曲",
+                configRef.get().restoreJapaneseHanTitles,
+                palette,
+                checked -> updateConfig(uiContext, runtime, configRef, hooks, configRef.get().withRestoreJapaneseHanTitles(checked))
         );
         addDivider(uiContext, filterCard, palette.divider);
         addSwitchRow(
@@ -371,7 +408,121 @@ final class ScopeSettingsView {
         );
         contentColumn.addView(statusCard);
 
-        return scrollView;
+        return scrollContainer;
+    }
+
+    private static final class ScrollContainer {
+        final FrameLayout view;
+        final Runnable closeAction;
+
+        ScrollContainer(FrameLayout view, Runnable closeAction) {
+            this.view = view;
+            this.closeAction = closeAction;
+        }
+    }
+
+    private static ScrollContainer createScrollContainer(Context uiContext, PluginContext runtime) {
+        ClassLoader loader = ScopeSettingsView.class.getClassLoader();
+        FrameLayout nested = tryCreateNestedScrollView(uiContext, loader, runtime);
+        if (nested != null) {
+            configureScrollContainer(nested);
+            if (runtime != null) {
+                runtime.log("ScopeSettingsView: using androidx.core.widget.NestedScrollView", null);
+            }
+            return new ScrollContainer(nested, null);
+        }
+
+        ScrollView scrollView = new ScrollView(uiContext);
+        scrollView.setFillViewport(true);
+        configureScrollContainer(scrollView);
+        Runnable closeBridge = attachScrollBridgeFallback(uiContext, scrollView, loader, runtime);
+        if (runtime != null) {
+            runtime.log("ScopeSettingsView: NestedScrollView unavailable, using ScrollView fallback", null);
+        }
+        return new ScrollContainer(scrollView, closeBridge);
+    }
+
+    private static FrameLayout tryCreateNestedScrollView(
+            Context uiContext,
+            ClassLoader loader,
+            PluginContext runtime
+    ) {
+        if (loader == null) {
+            return null;
+        }
+        try {
+            Class<?> cls = Class.forName("androidx.core.widget.NestedScrollView", false, loader);
+            if (!FrameLayout.class.isAssignableFrom(cls)) {
+                return null;
+            }
+            Constructor<?> ctor = cls.getConstructor(Context.class);
+            FrameLayout view = (FrameLayout) ctor.newInstance(uiContext);
+            try {
+                Method setFillViewport = cls.getMethod("setFillViewport", boolean.class);
+                setFillViewport.invoke(view, Boolean.TRUE);
+            } catch (Throwable ignored) {
+                // Optional best-effort configuration.
+            }
+            return view;
+        } catch (Throwable err) {
+            if (runtime != null) {
+                runtime.log("ScopeSettingsView: failed to instantiate NestedScrollView", err);
+            }
+            return null;
+        }
+    }
+
+    private static void configureScrollContainer(FrameLayout container) {
+        container.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        container.setNestedScrollingEnabled(true);
+        // Inherit the host MiuixTheme surface color seamlessly.
+        container.setBackgroundColor(Color.TRANSPARENT);
+        container.setVerticalScrollBarEnabled(false);
+        // Keep clipping enabled so scrolled cards never bleed over GlassTopAppBar or the status bar.
+        container.setClipToPadding(true);
+        container.setClipChildren(true);
+    }
+
+    private static Runnable attachScrollBridgeFallback(
+            Context uiContext,
+            ScrollView scrollView,
+            ClassLoader loader,
+            PluginContext runtime
+    ) {
+        if (loader == null) {
+            return () -> scrollView.setOnScrollChangeListener(null);
+        }
+        try {
+            Class<?> bridgeCls = Class.forName("dev.amenhancer.module.ui.PluginSettingsScrollBridge", false, loader);
+            Method updateSupportsScroll = bridgeCls.getMethod("updateSupportsScroll", boolean.class);
+            Method report = bridgeCls.getMethod("report", float.class);
+            updateSupportsScroll.invoke(null, Boolean.TRUE);
+            report.invoke(null, 0f);
+            final int collapsePx = Math.max(1, dp(uiContext, 64));
+            final AtomicBoolean closed = new AtomicBoolean(false);
+            scrollView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+                if (closed.get()) {
+                    return;
+                }
+                float fraction = Math.max(0f, Math.min(1f, scrollY / (float) collapsePx));
+                try {
+                    report.invoke(null, fraction);
+                } catch (Throwable ignored) {
+                }
+            });
+            return () -> {
+                closed.set(true);
+                scrollView.setOnScrollChangeListener(null);
+            };
+        } catch (Throwable err) {
+            if (runtime != null) {
+                runtime.log("ScopeSettingsView: PluginSettingsScrollBridge unavailable", err);
+            }
+            return () -> scrollView.setOnScrollChangeListener(null);
+        }
     }
 
     private interface OnToggle {

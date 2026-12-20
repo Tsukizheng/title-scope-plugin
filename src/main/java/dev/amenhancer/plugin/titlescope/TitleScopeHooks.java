@@ -374,6 +374,8 @@ final class TitleScopeHooks {
             new ConcurrentHashMap<>();
     private final Set<String> westernAlbumTrackIds =
             Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<String> japaneseAlbumTrackIds =
+            Collections.newSetFromMap(new ConcurrentHashMap<>());
     private final Set<String> loggedNoBridgeWarning = ConcurrentHashMap.newKeySet();
 
     // Apple Music 7.1.0 LibraryDetailsPageFragment / RecentlyAdded / LibraryFragment tracking
@@ -496,6 +498,9 @@ final class TitleScopeHooks {
 
     void onConfigChanged() {
         ScopeConfig cfg = configRef.get();
+        if (!cfg.allowJapanese || !cfg.restoreJapaneseHanTitles) {
+            japaneseAlbumTrackIds.clear();
+        }
         BridgeHandles handles = bridgeHandles;
         if (handles != null) {
             purgeLockFreeStoreMaps(handles, cfg);
@@ -641,6 +646,7 @@ final class TitleScopeHooks {
         }
         collection2SessionByMediaId.clear();
         westernAlbumTrackIds.clear();
+        japaneseAlbumTrackIds.clear();
         bindingCandidateFieldsCache.clear();
         releaseAllPendingSearches();
         searchIndex.close();
@@ -1219,7 +1225,17 @@ final class TitleScopeHooks {
                                 boolean isAlbumWestern = mediaId != null
                                         && !mediaId.isEmpty()
                                         && westernAlbumTrackIds.contains(mediaId);
-                                if (!cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern)) {
+                                BridgeHandles bridge = bridgeHandles;
+                                boolean isJapaneseContext = (mediaId != null
+                                        && !mediaId.isEmpty()
+                                        && japaneseAlbumTrackIds.contains(mediaId))
+                                        || (bridge != null && ScopeConfig.isJapaneseLanguage(
+                                                bridge.lookupKnownOriginalLanguage(null, artist)));
+                                boolean allowJapaneseHan = cfg.shouldProbeJapaneseHanCandidate(
+                                        title, artist, genre, isJapaneseContext);
+                                boolean allowEnglishHan = !allowJapaneseHan && !isJapaneseContext
+                                        && cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern);
+                                if (!allowJapaneseHan && !allowEnglishHan) {
                                     skipProbe = true;
                                 }
                             }
@@ -1239,6 +1255,28 @@ final class TitleScopeHooks {
         } else {
             context.log("Target not found: " + CLS_ORIGINAL_POLICY, null);
         }
+    }
+
+    private void markJapaneseTrackId(String mediaId) {
+        if (isBlank(mediaId)) {
+            return;
+        }
+        if (japaneseAlbumTrackIds.size() > MAX_WESTERN_ALBUM_TRACK_IDS) {
+            japaneseAlbumTrackIds.clear();
+        }
+        japaneseAlbumTrackIds.add(mediaId.trim());
+    }
+
+    private static boolean hasJapaneseGenre(Collection<String> genres) {
+        if (genres == null || genres.isEmpty()) {
+            return false;
+        }
+        for (String g : genres) {
+            if (ScopeConfig.isJapaneseGenre(g)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasCjkOrAsianGenre(String genre, Object catalogGenresObj) {
@@ -1849,20 +1887,30 @@ final class TitleScopeHooks {
             }
         }
 
+        boolean albumHasKana = ScopeConfig.containsKana(albumName)
+                || ScopeConfig.containsKana(albumArtist);
+        boolean albumKnownJa = ScopeConfig.isJapaneseLanguage(
+                handles.lookupKnownOriginalLanguage(null, albumArtist));
+
+        List<String> markedJapaneseTrackIds = null;
         int sampledMetaCount = 0;
         for (Object track : tracks) {
             if (track == null) {
                 continue;
             }
             Object trackAttrs = invokeSafe(mediaEntityGetAttributesMethod, track);
+            String trackIsrc = null;
+            if (trackAttrs != null && attributesGetIsrcMethod != null) {
+                Object isrcObj = invokeSafe(attributesGetIsrcMethod, trackAttrs);
+                if (isrcObj instanceof String && !isBlank((String) isrcObj)) {
+                    trackIsrc = ((String) isrcObj).trim();
+                }
+            }
             if (trackAttrs != null && sampledMetaCount < 8) {
                 sampledMetaCount++;
                 collectAttributesGenres(trackAttrs, genres);
-                if (attributesGetIsrcMethod != null) {
-                    Object isrcObj = invokeSafe(attributesGetIsrcMethod, trackAttrs);
-                    if (isrcObj instanceof String && !isBlank((String) isrcObj)) {
-                        isrcs.add(((String) isrcObj).trim());
-                    }
+                if (trackIsrc != null) {
+                    isrcs.add(trackIsrc);
                 }
             }
             String trackId = resolveEntityMediaId(handles, track);
@@ -1936,7 +1984,15 @@ final class TitleScopeHooks {
                 if (eff != null && isAliasObjectAllowedFast(cfg, eff)) {
                     trackAlias = eff;
                 }
+                boolean trackIsJapaneseContext = albumHasKana
+                        || albumKnownJa
+                        || ScopeConfig.isJapaneseIsrc(trackIsrc)
+                        || hasJapaneseGenre(genres)
+                        || ScopeConfig.containsKana(rawTrackArtist);
+                boolean candidateJapanese = cfg.shouldProbeJapaneseHanCandidate(
+                        rawTrackTitle, rawTrackArtist, null, trackIsJapaneseContext);
                 boolean candidateWestern = cfg.allowEnglish
+                        && !trackIsJapaneseContext
                         && !hasCjkOrAsianGenre(null, genres)
                         && !ScopeConfig.containsKana(rawTrackTitle)
                         && !ScopeConfig.containsHangul(rawTrackTitle)
@@ -1946,7 +2002,13 @@ final class TitleScopeHooks {
                             || ScopeConfig.containsHan(rawTrackArtist)
                             || ScopeConfig.containsHan(albumName)
                             || ScopeConfig.containsHan(albumArtist));
-                if (cfg.shouldCorrectTitle(rawTrackTitle) || candidateWestern) {
+                if (candidateJapanese) {
+                    if (markedJapaneseTrackIds == null) {
+                        markedJapaneseTrackIds = new ArrayList<>();
+                    }
+                    markedJapaneseTrackIds.add(trackId);
+                }
+                if (cfg.shouldCorrectTitle(rawTrackTitle) || candidateWestern || candidateJapanese) {
                     String[] accMeta = handles.accountMetadata(trackId);
                     String accTitle = accMeta != null ? accMeta[0] : null;
                     String accArtist = accMeta != null ? accMeta[1] : null;
@@ -2029,7 +2091,46 @@ final class TitleScopeHooks {
                 inferredAlbumLang = trackLang.trim();
             }
         }
+        if (inferredAlbumLang == null) {
+            inferredAlbumLang = cfg.inferAlbumOriginalLanguage(genres, albumName, albumArtist);
+        }
+        if (inferredAlbumLang == null) {
+            String knownArtistLang = handles.lookupKnownOriginalLanguage(null, albumArtist);
+            if (!isBlank(knownArtistLang) && cfg.isLanguageAllowed(knownArtistLang)) {
+                inferredAlbumLang = knownArtistLang.trim();
+            }
+        }
+        boolean japaneseAlbumCandidate = cfg.allowJapanese
+                && cfg.restoreJapaneseHanTitles
+                && !ScopeConfig.containsHangul(albumName)
+                && !ScopeConfig.containsHangul(albumArtist)
+                && (ScopeConfig.isJapaneseLanguage(inferredAlbumLang) || albumHasKana || albumKnownJa);
+        if (japaneseAlbumCandidate && !trackIds.isEmpty()) {
+            if (japaneseAlbumTrackIds.size() > MAX_WESTERN_ALBUM_TRACK_IDS) {
+                japaneseAlbumTrackIds.clear();
+            }
+            japaneseAlbumTrackIds.addAll(trackIds);
+            for (String tid : trackIds) {
+                String[] rawMeta = rawTrackMetaById.get(tid);
+                String rawTitle = rawMeta != null ? rawMeta[0] : null;
+                String rawArtist = rawMeta != null ? rawMeta[1] : null;
+                if (cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, true)
+                        && !handles.hasOriginalMetadata(tid)
+                        && handles.isOriginalResolved(tid)) {
+                    handles.resetOriginalResolutionState(tid);
+                }
+            }
+        } else if (markedJapaneseTrackIds != null && !markedJapaneseTrackIds.isEmpty()) {
+            if (japaneseAlbumTrackIds.size() > MAX_WESTERN_ALBUM_TRACK_IDS) {
+                japaneseAlbumTrackIds.clear();
+            }
+            japaneseAlbumTrackIds.addAll(markedJapaneseTrackIds);
+        }
+        boolean hasJapaneseTrackMark = japaneseAlbumCandidate
+                || (markedJapaneseTrackIds != null && !markedJapaneseTrackIds.isEmpty());
         boolean westernAlbumCandidate = cfg.allowEnglish
+                && !japaneseAlbumCandidate
+                && !ScopeConfig.isJapaneseLanguage(inferredAlbumLang)
                 && !hasCjkOrAsianGenre(null, genres)
                 && !ScopeConfig.containsKana(albumName)
                 && !ScopeConfig.containsHangul(albumName)
@@ -2061,7 +2162,8 @@ final class TitleScopeHooks {
                 registeredLookupIds,
                 signatures,
                 albumDirectApplied,
-                westernAlbumCandidate
+                westernAlbumCandidate,
+                hasJapaneseTrackMark
         );
         collection2SessionsByVm.put(vm, session);
         WeakReference<Collection2AlbumSession> sessionRef = new WeakReference<>(session);
@@ -2421,6 +2523,9 @@ final class TitleScopeHooks {
         if (session.hasWesternTrackMark) {
             westernAlbumTrackIds.removeAll(session.trackEntitiesById.keySet());
         }
+        if (session.hasJapaneseTrackMark) {
+            japaneseAlbumTrackIds.removeAll(session.trackEntitiesById.keySet());
+        }
     }
 
     private void collectAttributesGenres(Object attrs, List<String> out) {
@@ -2468,6 +2573,16 @@ final class TitleScopeHooks {
                 return false;
             }
             return ScopeConfig.containsHan(albumName) || ScopeConfig.containsHan(albumArtist);
+        }
+        if (ScopeConfig.isJapaneseLanguage(language) && cfg.restoreJapaneseHanTitles) {
+            if (ScopeConfig.containsHangul(albumName) || ScopeConfig.containsHangul(albumArtist)) {
+                return false;
+            }
+            if (!cfg.romajiOnly) {
+                return true;
+            }
+            return (!isBlank(albumName) && !ScopeConfig.containsKana(albumName))
+                    || (!isBlank(albumArtist) && !ScopeConfig.containsKana(albumArtist));
         }
         if (!cfg.romajiOnly) {
             return true;
@@ -3616,6 +3731,13 @@ final class TitleScopeHooks {
             // artist-only/localized aliases until confirmed original metadata exists.
             if (!handles.hasOriginalMetadata(mediaId)) {
                 pendingVisibleIds.add(mediaId);
+                if (!isAlbumItem && !isArtistItem) {
+                    boolean isJaCtx = ScopeConfig.isJapaneseLanguage(
+                            handles.lookupKnownOriginalLanguage(null, rawArtist));
+                    if (cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, isJaCtx)) {
+                        markJapaneseTrackId(mediaId);
+                    }
+                }
                 if (isAlbumItem && session.directAlbumResolveIds.add(mediaId)) {
                     Object memAlbum = handles.cachedOriginalEntityInMemory(
                             handles.localizedEntityAlbum, mediaId, null);
@@ -4849,6 +4971,7 @@ final class TitleScopeHooks {
         final AtomicBoolean headerTriggered = new AtomicBoolean(false);
         final AtomicBoolean albumDirectAliasApplied;
         final boolean hasWesternTrackMark;
+        final boolean hasJapaneseTrackMark;
         volatile String rawMoreByArtistTitle = null;
         volatile String lastAppliedMoreByArtistTitle = null;
         volatile boolean cancelled = false;
@@ -4870,7 +4993,8 @@ final class TitleScopeHooks {
                 Set<String> registeredLookupIds,
                 Map<String, String> lastAppliedSignatureById,
                 boolean albumDirectAliasApplied,
-                boolean hasWesternTrackMark
+                boolean hasWesternTrackMark,
+                boolean hasJapaneseTrackMark
         ) {
             this.viewModelRef = new WeakReference<>(viewModel);
             this.albumEntityRef = new WeakReference<>(albumEntity);
@@ -4888,6 +5012,7 @@ final class TitleScopeHooks {
             this.lastAppliedSignatureById = lastAppliedSignatureById;
             this.albumDirectAliasApplied = new AtomicBoolean(albumDirectAliasApplied);
             this.hasWesternTrackMark = hasWesternTrackMark;
+            this.hasJapaneseTrackMark = hasJapaneseTrackMark;
         }
     }
 
@@ -5483,6 +5608,11 @@ final class TitleScopeHooks {
                         }
                     }
                 } else if ("SONG".equals(kind)) {
+                    boolean isJaCtx = ScopeConfig.isJapaneseLanguage(
+                            handles.lookupKnownOriginalLanguage(null, rawArtist));
+                    if (cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, isJaCtx)) {
+                        markJapaneseTrackId(mediaId);
+                    }
                     songIdsToSchedule.add(mediaId);
                     triggeredCount++;
                 } else if ("ARTIST".equals(kind)) {
@@ -6593,7 +6723,16 @@ final class TitleScopeHooks {
                 List<String> itemGenres = new ArrayList<>();
                 collectAttributesGenres(attrs, itemGenres);
                 if ("SONG".equals(kind)) {
+                    boolean songJaContext = ScopeConfig.containsKana(rawArtist)
+                            || hasJapaneseGenre(itemGenres)
+                            || (item.sameArtist && ScopeConfig.isJapaneseLanguage(artistLang))
+                            || ScopeConfig.isJapaneseLanguage(
+                                    handles.lookupKnownOriginalLanguage(null, rawArtist));
+                    boolean candidateJapanese = cfg.shouldProbeJapaneseHanCandidate(
+                            rawTitle, rawArtist, null, songJaContext);
                     boolean candidateWestern = cfg.allowEnglish
+                            && !songJaContext
+                            && !(item.sameArtist && ScopeConfig.isJapaneseLanguage(artistLang))
                             && !hasCjkOrAsianGenre(null, itemGenres)
                             && !ScopeConfig.containsKana(rawTitle)
                             && !ScopeConfig.containsHangul(rawTitle)
@@ -6602,13 +6741,16 @@ final class TitleScopeHooks {
                             && (ScopeConfig.containsHan(rawTitle)
                                 || ScopeConfig.containsHan(rawArtist)
                                 || (item.sameArtist && "en-US".equals(artistLang)));
+                    if (candidateJapanese) {
+                        markJapaneseTrackId(mediaId);
+                    }
                     if (candidateWestern) {
                         if (westernAlbumTrackIds.size() > MAX_WESTERN_ALBUM_TRACK_IDS) {
                             westernAlbumTrackIds.clear();
                         }
                         westernAlbumTrackIds.add(mediaId);
                     }
-                    if (cfg.shouldCorrectTitle(rawTitle) || candidateWestern) {
+                    if (cfg.shouldCorrectTitle(rawTitle) || candidateWestern || candidateJapanese) {
                         String[] accMeta = handles.accountMetadata(mediaId);
                         String accTitle = accMeta != null ? accMeta[0] : null;
                         String accArtist = accMeta != null ? accMeta[1] : null;

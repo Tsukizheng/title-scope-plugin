@@ -48,6 +48,7 @@ public final class TitleScopePlugin extends AmppPlugin {
                             + ", zh=" + cfg.allowChinese
                             + ", en=" + cfg.allowEnglish
                             + ", romajiOnly=" + cfg.romajiOnly
+                            + ", restoreJaHan=" + cfg.restoreJapaneseHanTitles
                             + ", optimizeAlbum=" + cfg.optimizeAlbumPage + ")",
                     null
             );
@@ -63,17 +64,6 @@ public final class TitleScopePlugin extends AmppPlugin {
 
     @Override
     public PluginSettingsSession createSettings(Context context) {
-        final View view = ScopeSettingsView.create(context, runtime, configRef, hooks);
-        return new PluginSettingsSession() {
-            @Override
-            public View getView() {
-                return view;
-            }
-
-            @Override
-            public void close() {
-                // No background tasks or listeners bound to the settings session.
-            }
-        };
+        return ScopeSettingsView.createSession(context, runtime, configRef, hooks);
     }
 }
