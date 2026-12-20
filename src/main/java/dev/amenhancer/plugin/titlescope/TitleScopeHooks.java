@@ -572,7 +572,7 @@ final class TitleScopeHooks {
         installLibrarySearchHooks(hostLoader);
 
         context.log(
-                "TitleScopeHooks v1.4.1 (SDK v" + PluginContext.API_VERSION
+                "TitleScopeHooks v1.4.3 (SDK v" + PluginContext.API_VERSION
                         + ") installed total=" + getInstalledHookCount()
                         + " (core=" + corePolicyHookCount
                         + ", lang=" + langHookCount
@@ -1110,12 +1110,14 @@ final class TitleScopeHooks {
                     String genre = null;
                     Object catalogGenresObj = null;
                     String isrc = null;
+                    Object artistLanguagesObj = null;
                     try {
                         Object arg0 = chain.getArg(0);
                         genre = arg0 instanceof String ? (String) arg0 : null;
                         catalogGenresObj = chain.getArg(1);
                         Object arg2 = chain.getArg(2);
                         isrc = arg2 instanceof String ? (String) arg2 : null;
+                        artistLanguagesObj = chain.getArg(3);
                     } catch (Throwable err) {
                         context.log("languageTagsForOriginalMetadata arg read error", err);
                     }
@@ -1127,7 +1129,20 @@ final class TitleScopeHooks {
                         List<?> rawList = (List<?>) res;
                         ScopeConfig cfg = configRef.get();
                         if (rawList.isEmpty()) {
+                            boolean hasNonEnArtistLang = false;
+                            if (artistLanguagesObj instanceof Collection<?>) {
+                                for (Object langItem : (Collection<?>) artistLanguagesObj) {
+                                    if (langItem instanceof String) {
+                                        String al = ((String) langItem).trim();
+                                        if (!al.isEmpty() && !ScopeConfig.isEnglishLanguage(al)) {
+                                            hasNonEnArtistLang = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             if (cfg.allowEnglish
+                                    && !hasNonEnArtistLang
                                     && ScopeConfig.isWesternIsrc(isrc)
                                     && !hasCjkOrAsianGenre(genre, catalogGenresObj)) {
                                 return Collections.singletonList("en-US");
@@ -1169,21 +1184,40 @@ final class TitleScopeHooks {
                     boolean accepted = false;
                     try {
                         ScopeConfig cfg = configRef.get();
-                        if (cfg.allowEnglish) {
-                            Object alias = chain.getArg(0);
-                            if (alias != null) {
-                                String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
-                                if (ScopeConfig.isEnglishLanguage(lang)) {
-                                    String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
-                                    String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
-                                    String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
-                                    Object rawLocTitle = chain.getArg(1);
-                                    Object rawLocArtist = chain.getArg(2);
-                                    String localizedTitle = rawLocTitle instanceof String ? (String) rawLocTitle : null;
-                                    String localizedArtist = rawLocArtist instanceof String ? (String) rawLocArtist : null;
-                                    accepted = ScopeConfig.isConfidentEnglishSongAlias(
-                                            aliasTitle, aliasArtist, aliasAlbum, localizedTitle, localizedArtist
-                                    );
+                        Object alias = chain.getArg(0);
+                        if (alias != null) {
+                            String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+                            Object rawLocTitle = chain.getArg(1);
+                            String localizedTitle = rawLocTitle instanceof String ? (String) rawLocTitle : null;
+                            if (cfg.allowEnglish && ScopeConfig.isEnglishLanguage(lang)) {
+                                String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                                String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+                                String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+                                Object rawLocArtist = chain.getArg(2);
+                                String localizedArtist = rawLocArtist instanceof String ? (String) rawLocArtist : null;
+                                accepted = ScopeConfig.isConfidentEnglishSongAlias(
+                                        aliasTitle, aliasArtist, aliasAlbum, localizedTitle, localizedArtist
+                                );
+                                overrideResult = true;
+                            } else if (ScopeConfig.isJapaneseLanguage(lang)
+                                    && ScopeConfig.isSuspiciousJapaneseLatinFallback(
+                                            lang,
+                                            AmppReflect.getStringFieldFast(aliasTitleField, alias),
+                                            localizedTitle)) {
+                                accepted = false;
+                                overrideResult = true;
+                            } else if (cfg.romajiOnly
+                                    && localizedTitle != null
+                                    && ScopeConfig.containsHan(localizedTitle)
+                                    && !ScopeConfig.containsKana(localizedTitle)
+                                    && !ScopeConfig.containsHangul(localizedTitle)) {
+                                if (ScopeConfig.isJapaneseLanguage(lang)) {
+                                    if (!cfg.allowJapanese || !cfg.restoreJapaneseHanTitles) {
+                                        accepted = false;
+                                        overrideResult = true;
+                                    }
+                                } else if (!ScopeConfig.isEnglishLanguage(lang)) {
+                                    accepted = false;
                                     overrideResult = true;
                                 }
                             }
@@ -1226,13 +1260,21 @@ final class TitleScopeHooks {
                                         && !mediaId.isEmpty()
                                         && westernAlbumTrackIds.contains(mediaId);
                                 BridgeHandles bridge = bridgeHandles;
-                                boolean isJapaneseContext = (mediaId != null
+                                String knownArtistLang = bridge != null
+                                        ? bridge.lookupKnownOriginalLanguage(null, artist)
+                                        : null;
+                                boolean inJapaneseAlbumSet = mediaId != null
                                         && !mediaId.isEmpty()
-                                        && japaneseAlbumTrackIds.contains(mediaId))
-                                        || (bridge != null && ScopeConfig.isJapaneseLanguage(
-                                                bridge.lookupKnownOriginalLanguage(null, artist)));
-                                boolean allowJapaneseHan = cfg.shouldProbeJapaneseHanCandidate(
-                                        title, artist, genre, isJapaneseContext);
+                                        && japaneseAlbumTrackIds.contains(mediaId);
+                                boolean isJapaneseContext = inJapaneseAlbumSet
+                                        || ScopeConfig.isJapaneseLanguage(knownArtistLang);
+                                boolean isKnownNonJaNonEnArtist = !inJapaneseAlbumSet
+                                        && !isBlank(knownArtistLang)
+                                        && !ScopeConfig.isJapaneseLanguage(knownArtistLang)
+                                        && !ScopeConfig.isEnglishLanguage(knownArtistLang);
+                                boolean allowJapaneseHan = !isKnownNonJaNonEnArtist
+                                        && cfg.shouldProbeJapaneseHanCandidate(
+                                                title, artist, genre, isJapaneseContext);
                                 boolean allowEnglishHan = !allowJapaneseHan && !isJapaneseContext
                                         && cfg.shouldProbeEnglishCandidate(title, artist, genre, isAlbumWestern);
                                 if (!allowJapaneseHan && !allowEnglishHan) {
@@ -1255,6 +1297,41 @@ final class TitleScopeHooks {
         } else {
             context.log("Target not found: " + CLS_ORIGINAL_POLICY, null);
         }
+
+        // Prevent a single Western-distributed release (e.g. DG/London Symphony) from overwriting
+        // a known non-English artist's region (e.g. Joe Hisaishi / 久石譲 -> ja-JP) with en-US.
+        Class<?> resCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_RESOLUTION_COORDINATOR);
+        if (resCoordCls != null) {
+            for (Method m : AmppReflect.findMethods(resCoordCls, "rememberOriginalLanguageForArtist", 2)) {
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    boolean blockWrite = false;
+                    try {
+                        Object arg0 = chain.getArg(0);
+                        Object arg1 = chain.getArg(1);
+                        String mediaId = arg0 instanceof String ? (String) arg0 : null;
+                        String lang = arg1 instanceof String ? (String) arg1 : null;
+                        if (ScopeConfig.isEnglishLanguage(lang) && !isBlank(mediaId)) {
+                            BridgeHandles handles = bridgeHandles;
+                            String[] rawMeta = resolveRawMetaForMediaId(handles, mediaId);
+                            String rawArtist = rawMeta != null && rawMeta.length > 1 ? rawMeta[1] : null;
+                            if (ScopeConfig.containsKana(rawArtist) || ScopeConfig.containsHangul(rawArtist)
+                                    || resolveKnownNonEnglishLanguageForMedia(handles, mediaId, rawArtist, null) != null) {
+                                blockedCount.incrementAndGet();
+                                blockWrite = true;
+                            }
+                        }
+                    } catch (Throwable err) {
+                        context.log("rememberOriginalLanguageForArtist filter error", err);
+                    }
+                    if (blockWrite) {
+                        return null;
+                    }
+                    return chain.proceed();
+                })) {
+                    langHookCount++;
+                }
+            }
+        }
     }
 
     private void markJapaneseTrackId(String mediaId) {
@@ -1273,6 +1350,18 @@ final class TitleScopeHooks {
         }
         for (String g : genres) {
             if (ScopeConfig.isJapaneseGenre(g)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasChineseOrKoreanGenre(Collection<String> genres) {
+        if (genres == null || genres.isEmpty()) {
+            return false;
+        }
+        for (String g : genres) {
+            if (ScopeConfig.isChineseOrKoreanGenre(g)) {
                 return true;
             }
         }
@@ -1499,51 +1588,77 @@ final class TitleScopeHooks {
             );
         }
 
-        // Read-only observe on AppleMetadataOverrideApplicationCoordinator.apply(8)
+        // Intercept on AppleMetadataOverrideApplicationCoordinator.apply(8)
+        // Short-circuits suspicious ja-JP pure-Latin English fallback aliases before AM++ stores or applies them.
         Class<?> appCoordCls = AmppReflect.loadClassOrNull(amppLoader, CLS_OVERRIDE_APP_COORDINATOR);
         if (appCoordCls != null) {
             for (Method m : AmppReflect.findMethods(appCoordCls, "apply", 8)) {
-                if (registerObserve(m, new PluginObserver() {
-                    @Override
-                    public void after(PluginObservation call) {
-                        try {
-                            if (!bridgeCaptured) {
-                                Object receiver = call.getReceiver();
-                                if (receiver != null) {
-                                    Object coord = AmppReflect.getFieldFast(appCoordResolutionCoordField, receiver);
-                                    if (coord != null) {
-                                        tryCaptureBridge(coord, false);
-                                    } else {
-                                        Object libHooks = AmppReflect.getFieldFast(appCoordLibraryHooksField, receiver);
-                                        if (libHooks != null) {
-                                            tryCaptureBridge(libHooks, true);
-                                        }
+                if (registerIntercept(m, PluginHooks.PRIORITY_HIGH, chain -> {
+                    String mediaId = null;
+                    Object alias = null;
+                    boolean originalMetadata = false;
+                    boolean blockFallback = false;
+                    try {
+                        if (!bridgeCaptured) {
+                            Object receiver = chain.getThisObject();
+                            if (receiver != null) {
+                                Object coord = AmppReflect.getFieldFast(appCoordResolutionCoordField, receiver);
+                                if (coord != null) {
+                                    tryCaptureBridge(coord, false);
+                                } else {
+                                    Object libHooks = AmppReflect.getFieldFast(appCoordLibraryHooksField, receiver);
+                                    if (libHooks != null) {
+                                        tryCaptureBridge(libHooks, true);
                                     }
                                 }
                             }
-                            ScopeConfig currentCfg = configRef.get();
-                            if (call.getThrowable() != null
-                                    || (!currentCfg.optimizeAlbumPage && !currentCfg.optimizeLibrarySongs)) {
-                                return;
-                            }
-                            Object[] args = call.getArguments();
-                            if (args == null || args.length < 5) {
-                                return;
-                            }
-                            String mediaId = args[0] instanceof String ? (String) args[0] : null;
-                            Object alias = args[1];
-                            boolean originalMetadata = Boolean.TRUE.equals(args[4]);
-                            if (mediaId == null || alias == null || !originalMetadata) {
-                                return;
-                            }
-                            if (!isAliasObjectAllowedFast(configRef.get(), alias)) {
-                                return;
-                            }
-                            onOriginalOverrideApplied(mediaId, alias);
-                        } catch (Throwable err) {
-                            context.log("apply observe error", err);
                         }
+                        Object arg0 = chain.getArg(0);
+                        Object arg1 = chain.getArg(1);
+                        Object arg4 = chain.getArg(4);
+                        Object arg6 = chain.getArg(6);
+                        mediaId = arg0 instanceof String ? (String) arg0 : null;
+                        alias = arg1;
+                        originalMetadata = Boolean.TRUE.equals(arg4);
+                        boolean artistOnly = Boolean.TRUE.equals(arg6);
+                        if (originalMetadata && !artistOnly && mediaId != null && alias != null) {
+                            BridgeHandles handles = bridgeHandles;
+                            String[] rawMeta = resolveRawMetaForMediaId(handles, mediaId);
+                            String rawTitle = rawMeta != null ? rawMeta[0] : null;
+                            String rawArtist = rawMeta != null && rawMeta.length > 1 ? rawMeta[1] : null;
+                            if (isConflictingAliasForContext(handles, mediaId, alias, rawTitle, rawArtist, null)) {
+                                evictPollutedAliasForId(handles, mediaId, alias, rawTitle, false);
+                                String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+                                String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+                                String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+                                String effectiveTitle = !isBlank(aliasTitle) ? aliasTitle : aliasAlbum;
+                                context.log("Blocked conflicting original alias: id=" + mediaId
+                                        + ", lang=" + lang + ", title=" + effectiveTitle
+                                        + ", raw=" + rawTitle + "/" + rawArtist, null);
+                                blockedCount.incrementAndGet();
+                                blockFallback = true;
+                            }
+                        }
+                    } catch (Throwable err) {
+                        context.log("apply intercept pre-check error", err);
                     }
+                    if (blockFallback) {
+                        return null;
+                    }
+                    Object res = chain.proceed();
+                    try {
+                        ScopeConfig currentCfg = configRef.get();
+                        if ((currentCfg.optimizeAlbumPage || currentCfg.optimizeLibrarySongs)
+                                && mediaId != null
+                                && alias != null
+                                && originalMetadata
+                                && isAliasObjectAllowedFast(currentCfg, alias)) {
+                            onOriginalOverrideApplied(mediaId, alias);
+                        }
+                    } catch (Throwable err) {
+                        context.log("apply intercept post error", err);
+                    }
+                    return res;
                 })) {
                     albumHookCount++;
                 }
@@ -1596,7 +1711,9 @@ final class TitleScopeHooks {
             );
             if (albumMediaId != null) {
                 Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, false);
-                if (albumAlias != null) {
+                if (albumAlias != null
+                        && isAllowedForWesternGuard(albumAlias, albumName, albumArtist)
+                        && !isConflictingAliasForContext(handles, albumMediaId, albumAlias, albumName, albumArtist, null)) {
                     if (!handles.hasOriginalMetadata(albumMediaId)) {
                         handles.rememberOriginalMetadata(albumMediaId, albumAlias, true);
                     }
@@ -1762,12 +1879,25 @@ final class TitleScopeHooks {
     }
 
     private boolean isAllowedForWesternGuard(Object alias, String rawTitle, String rawArtist) {
+        if (alias == null) {
+            return true;
+        }
         String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+        if (ScopeConfig.isJapaneseLanguage(lang)) {
+            String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+            String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+            String effectiveTitle = !isBlank(aliasTitle) ? aliasTitle : aliasAlbum;
+            return !ScopeConfig.isSuspiciousJapaneseLatinFallback(lang, effectiveTitle, rawTitle);
+        }
         if (!ScopeConfig.isEnglishLanguage(lang)) {
             return true;
         }
         if (ScopeConfig.containsKana(rawTitle) || ScopeConfig.containsHangul(rawTitle)
                 || ScopeConfig.containsKana(rawArtist) || ScopeConfig.containsHangul(rawArtist)) {
+            return false;
+        }
+        BridgeHandles handles = bridgeHandles;
+        if (handles != null && resolveKnownNonEnglishLanguageForMedia(handles, null, rawArtist, alias) != null) {
             return false;
         }
         if (ScopeConfig.containsHan(rawTitle) || ScopeConfig.containsHan(rawArtist)) {
@@ -1778,6 +1908,234 @@ final class TitleScopeHooks {
             return ScopeConfig.isWesternRestorationAlias(effectiveTitle, aliasArtist, rawTitle, rawArtist);
         }
         return true;
+    }
+
+    private boolean isSuspiciousJapaneseLatinAlias(Object alias, String rawTitle) {
+        if (alias == null || isBlank(rawTitle)) {
+            return false;
+        }
+        String lang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+        if (!ScopeConfig.isJapaneseLanguage(lang)) {
+            return false;
+        }
+        String aliasTitle = AmppReflect.getStringFieldFast(aliasTitleField, alias);
+        String aliasAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, alias);
+        String effectiveTitle = !isBlank(aliasTitle) ? aliasTitle : aliasAlbum;
+        return ScopeConfig.isSuspiciousJapaneseLatinFallback(lang, effectiveTitle, rawTitle);
+    }
+
+    private String resolveKnownNonEnglishLanguageForMedia(
+            BridgeHandles handles,
+            String mediaId,
+            String rawArtist,
+            Object alias
+    ) {
+        if (!isBlank(mediaId)) {
+            WeakReference<Collection2AlbumSession> c2Ref = collection2SessionByMediaId.get(mediaId);
+            if (c2Ref != null) {
+                Collection2AlbumSession c2 = c2Ref.get();
+                if (c2 != null && !c2.cancelled && c2.hasJapaneseTrackMark) {
+                    return "ja-JP";
+                }
+            }
+            WeakReference<ArtistProfileSession> artistRef = artistProfileSessionByMediaId.get(mediaId);
+            if (artistRef != null) {
+                ArtistProfileSession artist = artistRef.get();
+                if (artist != null
+                        && artist.ownerRef.get() != null
+                        && !isBlank(artist.resolvedArtistLang)
+                        && !ScopeConfig.isEnglishLanguage(artist.resolvedArtistLang)) {
+                    return artist.resolvedArtistLang.trim();
+                }
+            }
+            if (handles != null) {
+                Collection<String> assocArtistIds = handles.associatedArtistIds(mediaId);
+                for (String artistId : assocArtistIds) {
+                    String artistLang = handles.lookupKnownOriginalLanguage(artistId, null);
+                    if (!isBlank(artistLang) && !ScopeConfig.isEnglishLanguage(artistLang)) {
+                        return artistLang.trim();
+                    }
+                }
+            }
+        }
+        if (handles != null && !isBlank(rawArtist)) {
+            String byRawArtist = handles.lookupKnownOriginalLanguage(null, rawArtist);
+            if (!isBlank(byRawArtist) && !ScopeConfig.isEnglishLanguage(byRawArtist)) {
+                return byRawArtist.trim();
+            }
+        }
+        if (handles != null && alias != null) {
+            String aliasArtist = AmppReflect.getStringFieldFast(aliasArtistField, alias);
+            if (!isBlank(aliasArtist)) {
+                String byAliasArtist = handles.lookupKnownOriginalLanguage(null, aliasArtist);
+                if (!isBlank(byAliasArtist) && !ScopeConfig.isEnglishLanguage(byAliasArtist)) {
+                    return byAliasArtist.trim();
+                }
+            }
+        }
+        return null;
+    }
+
+    private boolean isConflictingAliasForContext(
+            BridgeHandles handles,
+            String mediaId,
+            Object alias,
+            String rawTitle,
+            String rawArtist,
+            String explicitExpectedLang
+    ) {
+        if (alias == null) {
+            return false;
+        }
+        if (isSuspiciousJapaneseLatinAlias(alias, rawTitle)) {
+            return true;
+        }
+        String aliasLang = AmppReflect.getStringFieldFast(aliasLanguageField, alias);
+        if (ScopeConfig.isEnglishLanguage(aliasLang)) {
+            if (ScopeConfig.isConflictingEnglishAliasForKnownLanguage(aliasLang, explicitExpectedLang)) {
+                return true;
+            }
+            String knownNonEn = resolveKnownNonEnglishLanguageForMedia(handles, mediaId, rawArtist, alias);
+            return ScopeConfig.isConflictingEnglishAliasForKnownLanguage(aliasLang, knownNonEn);
+        }
+        return false;
+    }
+
+    private void evictPollutedAlbumForIds(
+            BridgeHandles handles,
+            String albumMediaId,
+            Collection<String> altIds,
+            Object rejectedAlias,
+            String rawAlbumName
+    ) {
+        if (handles == null) {
+            return;
+        }
+        evictPollutedAliasForId(handles, albumMediaId, rejectedAlias, rawAlbumName, true);
+        if (altIds != null) {
+            for (String altId : altIds) {
+                evictPollutedAliasForId(handles, altId, rejectedAlias, rawAlbumName, true);
+            }
+        }
+    }
+
+    private void evictPollutedAliasForId(
+            BridgeHandles handles,
+            String mediaId,
+            Object rejectedAlias,
+            String rawTitle,
+            boolean albumOnly
+    ) {
+        if (handles == null || isBlank(mediaId)) {
+            return;
+        }
+        Object existingOrig = handles.originalMetadata(mediaId);
+        if (existingOrig != null && (existingOrig == rejectedAlias
+                || aliasSignature(existingOrig).equals(aliasSignature(rejectedAlias))
+                || isSuspiciousJapaneseLatinAlias(existingOrig, rawTitle)
+                || isConflictingAliasForContext(handles, mediaId, existingOrig, rawTitle, null, null))) {
+            handles.removeOriginalMetadata(mediaId);
+            existingOrig = null;
+        }
+        String rejectedSig = rejectedAlias != null ? aliasSignature(rejectedAlias) : null;
+        Object cachedAlbum = handles.cachedOriginalEntityInMemory("ALBUM", mediaId);
+        boolean albumPolluted = albumOnly || (cachedAlbum != null
+                && ((rejectedSig != null && rejectedSig.equals(aliasSignature(cachedAlbum)))
+                    || isSuspiciousJapaneseLatinAlias(cachedAlbum, rawTitle)
+                    || isConflictingAliasForContext(handles, mediaId, cachedAlbum, rawTitle, null, null)));
+        if (albumPolluted) {
+            if (existingOrig != null
+                    && aliasHasAlbumTitle(existingOrig)
+                    && !isSuspiciousJapaneseLatinAlias(existingOrig, rawTitle)
+                    && !isConflictingAliasForContext(handles, mediaId, existingOrig, rawTitle, null, null)) {
+                handles.putPersistentOriginalEntity("ALBUM", mediaId, existingOrig);
+            } else {
+                handles.evictPersistentOriginalEntity("ALBUM", mediaId);
+            }
+        }
+        if (!albumOnly) {
+            Object cachedVerified = handles.cachedOriginalEntityInMemory("VERIFIED_SONG", mediaId);
+            if (cachedVerified != null
+                    && ((rejectedSig != null && rejectedSig.equals(aliasSignature(cachedVerified)))
+                        || isSuspiciousJapaneseLatinAlias(cachedVerified, rawTitle)
+                        || isConflictingAliasForContext(handles, mediaId, cachedVerified, rawTitle, null, null))) {
+                handles.evictPersistentOriginalEntity("VERIFIED_SONG", mediaId);
+            }
+            Object cachedSong = handles.cachedOriginalEntityInMemory("ENTITY_SONG", mediaId);
+            if (cachedSong != null
+                    && ((rejectedSig != null && rejectedSig.equals(aliasSignature(cachedSong)))
+                        || isSuspiciousJapaneseLatinAlias(cachedSong, rawTitle)
+                        || isConflictingAliasForContext(handles, mediaId, cachedSong, rawTitle, null, null))) {
+                handles.evictPersistentOriginalEntity("ENTITY_SONG", mediaId);
+            }
+        }
+    }
+
+    private String resolveRawTitleForMediaId(BridgeHandles handles, String mediaId) {
+        String[] meta = resolveRawMetaForMediaId(handles, mediaId);
+        return meta != null ? meta[0] : null;
+    }
+
+    private String[] resolveRawMetaForMediaId(BridgeHandles handles, String mediaId) {
+        if (isBlank(mediaId)) {
+            return null;
+        }
+        WeakReference<Collection2AlbumSession> c2Ref = collection2SessionByMediaId.get(mediaId);
+        if (c2Ref != null) {
+            Collection2AlbumSession c2 = c2Ref.get();
+            if (c2 != null && !c2.cancelled) {
+                String canonicalId = c2.aliasIdToPrimaryTrackId.get(mediaId);
+                String targetId = canonicalId != null ? canonicalId : mediaId;
+                if (targetId.equals(c2.albumMediaId) && (!isBlank(c2.rawAlbumName) || !isBlank(c2.rawAlbumArtist))) {
+                    return new String[]{c2.rawAlbumName, c2.rawAlbumArtist};
+                }
+                String[] rawTrack = c2.rawTrackMetaById.get(targetId);
+                if (rawTrack != null && (!isBlank(rawTrack[0]) || (rawTrack.length > 1 && !isBlank(rawTrack[1])))) {
+                    return new String[]{rawTrack[0], rawTrack.length > 1 ? rawTrack[1] : null};
+                }
+                ViewItemMeta viewMeta = c2.viewItemMetaById.get(targetId);
+                if (viewMeta != null && (!isBlank(viewMeta.rawTitle) || !isBlank(viewMeta.rawArtist))) {
+                    return new String[]{viewMeta.rawTitle, viewMeta.rawArtist};
+                }
+            }
+        }
+        WeakReference<LibraryDetailsSession> libRef = librarySessionByMediaId.get(mediaId);
+        if (libRef != null) {
+            LibraryDetailsSession lib = libRef.get();
+            if (lib != null && !lib.destroyed) {
+                String[] raw = lib.rawMetaByMediaId.get(mediaId);
+                if (raw != null && raw.length > 0 && (!isBlank(raw[0]) || (raw.length > 1 && !isBlank(raw[1])))) {
+                    return new String[]{raw[0], raw.length > 1 ? raw[1] : null};
+                }
+            }
+        }
+        WeakReference<LibraryEpoxySession> epoxyRef = libraryEpoxySessionByMediaId.get(mediaId);
+        if (epoxyRef != null) {
+            LibraryEpoxySession epoxy = epoxyRef.get();
+            if (epoxy != null && epoxy.controllerRef.get() != null) {
+                String[] raw = epoxy.rawMetaById.get(mediaId);
+                if (raw != null && raw.length > 0 && (!isBlank(raw[0]) || (raw.length > 1 && !isBlank(raw[1])))) {
+                    return new String[]{raw[0], raw.length > 1 ? raw[1] : null};
+                }
+            }
+        }
+        WeakReference<ArtistProfileSession> artistRef = artistProfileSessionByMediaId.get(mediaId);
+        if (artistRef != null) {
+            ArtistProfileSession artist = artistRef.get();
+            if (artist != null && artist.ownerRef.get() != null) {
+                String[] raw = artist.rawMetaById.get(mediaId);
+                if (raw != null && raw.length > 0 && (!isBlank(raw[0]) || (raw.length > 1 && !isBlank(raw[1])))) {
+                    return new String[]{raw[0], raw.length > 1 ? raw[1] : null};
+                }
+            }
+        }
+        if (handles != null) {
+            String[] account = handles.accountMetadata(mediaId);
+            if (account != null && account.length > 0 && (!isBlank(account[0]) || (account.length > 1 && !isBlank(account[1])))) {
+                return new String[]{account[0], account.length > 1 ? account[1] : null};
+            }
+        }
+        return null;
     }
 
     private void onCollection2SetDataAsync(
@@ -1860,6 +2218,29 @@ final class TitleScopeHooks {
         boolean albumDirectApplied = false;
         Object fallbackTrackAlias = null;
 
+        int sampledMetaCount = 0;
+        for (Object track : tracks) {
+            if (track == null || sampledMetaCount >= 8) {
+                continue;
+            }
+            Object trackAttrs = invokeSafe(mediaEntityGetAttributesMethod, track);
+            if (trackAttrs == null) {
+                continue;
+            }
+            sampledMetaCount++;
+            collectAttributesGenres(trackAttrs, genres);
+            if (attributesGetIsrcMethod != null) {
+                Object isrcObj = invokeSafe(attributesGetIsrcMethod, trackAttrs);
+                if (isrcObj instanceof String && !isBlank((String) isrcObj)) {
+                    isrcs.add(((String) isrcObj).trim());
+                }
+            }
+        }
+        String earlyExpectedLang = cfg.inferOriginalLanguage(genres, isrcs);
+        if (isBlank(earlyExpectedLang)) {
+            earlyExpectedLang = resolveKnownNonEnglishLanguageForMedia(handles, albumMediaId, albumArtist, null);
+        }
+
         if (albumMediaId != null) {
             if (!albumAltIds.isEmpty()) {
                 handles.mergeLookupIds(albumMediaId, albumAltIds);
@@ -1868,9 +2249,28 @@ final class TitleScopeHooks {
                     registeredLookupIds.add(altId);
                 }
             }
+            Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, true);
+            if (albumAlias != null && (!isAllowedForWesternGuard(albumAlias, albumName, albumArtist)
+                    || isConflictingAliasForContext(handles, albumMediaId, albumAlias, albumName, albumArtist, earlyExpectedLang))) {
+                evictPollutedAlbumForIds(handles, albumMediaId, albumAltIds, albumAlias, albumName);
+                if (albumAttrs != null) {
+                    if (!isBlank(albumName) && attributesSetNameMethod != null) {
+                        Object curN = invokeSafe(attributesGetNameMethod, albumAttrs);
+                        if (!albumName.equals(curN)) {
+                            invokeSafe(attributesSetNameMethod, albumAttrs, albumName);
+                        }
+                    }
+                    if (!isBlank(albumArtist) && attributesSetArtistNameMethod != null) {
+                        Object curA = invokeSafe(attributesGetArtistNameMethod, albumAttrs);
+                        if (!albumArtist.equals(curA)) {
+                            invokeSafe(attributesSetArtistNameMethod, albumAttrs, albumArtist);
+                        }
+                    }
+                }
+                albumAlias = null;
+            }
             handles.registerLibraryEntity(albumMediaId, albumEntity, handles.kindAlbum, albumAttrs, false, true);
             allIds.add(albumMediaId);
-            Object albumAlias = lookupCachedAlbumAlias(handles, cfg, albumMediaId, albumAltIds, true);
             if (albumAlias != null) {
                 if (aliasHasAlbumTitle(albumAlias) && !handles.hasOriginalMetadata(albumMediaId)) {
                     handles.rememberOriginalMetadata(albumMediaId, albumAlias, true);
@@ -1893,7 +2293,6 @@ final class TitleScopeHooks {
                 handles.lookupKnownOriginalLanguage(null, albumArtist));
 
         List<String> markedJapaneseTrackIds = null;
-        int sampledMetaCount = 0;
         for (Object track : tracks) {
             if (track == null) {
                 continue;
@@ -1904,13 +2303,6 @@ final class TitleScopeHooks {
                 Object isrcObj = invokeSafe(attributesGetIsrcMethod, trackAttrs);
                 if (isrcObj instanceof String && !isBlank((String) isrcObj)) {
                     trackIsrc = ((String) isrcObj).trim();
-                }
-            }
-            if (trackAttrs != null && sampledMetaCount < 8) {
-                sampledMetaCount++;
-                collectAttributesGenres(trackAttrs, genres);
-                if (trackIsrc != null) {
-                    isrcs.add(trackIsrc);
                 }
             }
             String trackId = resolveEntityMediaId(handles, track);
@@ -1989,8 +2381,11 @@ final class TitleScopeHooks {
                         || ScopeConfig.isJapaneseIsrc(trackIsrc)
                         || hasJapaneseGenre(genres)
                         || ScopeConfig.containsKana(rawTrackArtist);
-                boolean candidateJapanese = cfg.shouldProbeJapaneseHanCandidate(
-                        rawTrackTitle, rawTrackArtist, null, trackIsJapaneseContext);
+                boolean trackIsChineseOrKoreanGenre = !trackIsJapaneseContext
+                        && hasChineseOrKoreanGenre(genres);
+                boolean candidateJapanese = !trackIsChineseOrKoreanGenre
+                        && cfg.shouldProbeJapaneseHanCandidate(
+                                rawTrackTitle, rawTrackArtist, null, trackIsJapaneseContext);
                 boolean candidateWestern = cfg.allowEnglish
                         && !trackIsJapaneseContext
                         && !hasCjkOrAsianGenre(null, genres)
@@ -2002,7 +2397,7 @@ final class TitleScopeHooks {
                             || ScopeConfig.containsHan(rawTrackArtist)
                             || ScopeConfig.containsHan(albumName)
                             || ScopeConfig.containsHan(albumArtist));
-                if (candidateJapanese) {
+                if (candidateJapanese && trackIsJapaneseContext) {
                     if (markedJapaneseTrackIds == null) {
                         markedJapaneseTrackIds = new ArrayList<>();
                     }
@@ -2069,6 +2464,15 @@ final class TitleScopeHooks {
         if (!albumDirectApplied && fallbackTrackAlias != null
                 && applyTrackAliasToAlbumEntity(albumEntity, fallbackTrackAlias, cfg)) {
             if (albumMediaId != null) {
+                persistTrackDerivedAlbumAliasIfNeeded(
+                        handles,
+                        cfg,
+                        albumMediaId,
+                        albumEntity,
+                        albumName,
+                        albumArtist,
+                        fallbackTrackAlias
+                );
                 String fallbackAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, fallbackTrackAlias);
                 String fallbackArtist = AmppReflect.getStringFieldFast(aliasArtistField, fallbackTrackAlias);
                 searchIndex.record(albumMediaId, albumName, albumArtist, albumName, fallbackAlbum, fallbackArtist, fallbackAlbum);
@@ -3183,6 +3587,27 @@ final class TitleScopeHooks {
         boolean isViewItem = viewEntityRefs != null && !viewEntityRefs.isEmpty();
         boolean isTrackItem = session.trackEntitiesById.containsKey(targetId);
 
+        String expectedSessionLang = session.hasJapaneseTrackMark ? "ja-JP" : null;
+        if (isAlbum) {
+            if (!isAllowedForWesternGuard(alias, session.rawAlbumName, session.rawAlbumArtist)
+                    || isConflictingAliasForContext(handles, targetId, alias, session.rawAlbumName, session.rawAlbumArtist, expectedSessionLang)) {
+                evictPollutedAlbumForIds(handles, targetId, null, alias, session.rawAlbumName);
+                return;
+            }
+        } else if (isTrackItem) {
+            String[] rawTrack = session.rawTrackMetaById.get(targetId);
+            if (rawTrack != null && (!isAllowedForWesternGuard(alias, rawTrack[0], rawTrack[1])
+                    || isConflictingAliasForContext(handles, targetId, alias, rawTrack[0], rawTrack[1], expectedSessionLang))) {
+                return;
+            }
+        } else if (isViewItem) {
+            ViewItemMeta meta = session.viewItemMetaById.get(targetId);
+            if (meta != null && (!isAllowedForWesternGuard(alias, meta.rawTitle, meta.rawArtist)
+                    || isConflictingAliasForContext(handles, targetId, alias, meta.rawTitle, meta.rawArtist, null))) {
+                return;
+            }
+        }
+
         if (canonicalId != null && !canonicalId.equals(mediaId)) {
             ViewItemMeta viewMeta = session.viewItemMetaById.get(targetId);
             boolean expectAlbumTitle = isAlbum || (viewMeta != null && viewMeta.isAlbumEntity);
@@ -3278,6 +3703,15 @@ final class TitleScopeHooks {
             if (!session.albumDirectAliasApplied.get()) {
                 Object albumEntity = session.albumEntityRef.get();
                 if (albumEntity != null && applyTrackAliasToAlbumEntity(albumEntity, alias, cfg)) {
+                    persistTrackDerivedAlbumAliasIfNeeded(
+                            handles,
+                            cfg,
+                            session.albumMediaId,
+                            albumEntity,
+                            session.rawAlbumName,
+                            session.rawAlbumArtist,
+                            alias
+                    );
                     String correctedArtist = currentAlbumArtistName(albumEntity);
                     if (!isBlank(correctedArtist)) {
                         updateMoreByArtistTitleIfNeeded(albumEntity, session, correctedArtist);
@@ -3734,7 +4168,7 @@ final class TitleScopeHooks {
                 if (!isAlbumItem && !isArtistItem) {
                     boolean isJaCtx = ScopeConfig.isJapaneseLanguage(
                             handles.lookupKnownOriginalLanguage(null, rawArtist));
-                    if (cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, isJaCtx)) {
+                    if (isJaCtx && cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, true)) {
                         markJapaneseTrackId(mediaId);
                     }
                 }
@@ -4682,6 +5116,9 @@ final class TitleScopeHooks {
         if (cfg != null && cfg.isEnglishLanguage(language)) {
             return ScopeConfig.isWesternRestorationAlias(next, null, cur, null);
         }
+        if (ScopeConfig.isSuspiciousJapaneseLatinFallback(language, next, cur)) {
+            return false;
+        }
         return true;
     }
 
@@ -4712,7 +5149,71 @@ final class TitleScopeHooks {
         if (cfg != null && cfg.isEnglishLanguage(language)) {
             return ScopeConfig.isWesternRestorationAlias(null, next, null, cur);
         }
+        if (ScopeConfig.isSuspiciousJapaneseLatinFallback(language, next, cur)) {
+            return false;
+        }
         return true;
+    }
+
+    private void persistTrackDerivedAlbumAliasIfNeeded(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            String albumMediaId,
+            Object albumEntity,
+            String rawAlbumName,
+            String rawAlbumArtist,
+            Object trackAlias
+    ) {
+        if (handles == null || cfg == null || !isPositiveDigits(albumMediaId) || trackAlias == null) {
+            return;
+        }
+        String trackAlbum = AmppReflect.getStringFieldFast(aliasAlbumField, trackAlias);
+        String language = AmppReflect.getStringFieldFast(aliasLanguageField, trackAlias);
+        if (isBlank(trackAlbum) || isBlank(language) || !cfg.isLanguageAllowed(language)) {
+            return;
+        }
+        if (!shouldApplyTrackAlbumName(rawAlbumName, trackAlbum, language, cfg)) {
+            return;
+        }
+        Object existing = handles.originalMetadata(albumMediaId);
+        if (existing != null
+                && aliasHasAlbumTitle(existing)
+                && isAllowedForWesternGuard(existing, rawAlbumName, rawAlbumArtist)) {
+            return;
+        }
+        String resolvedArtist = null;
+        if (!isBlank(rawAlbumArtist)) {
+            Object artistAlias = handles.lookupSharedOriginalArtistAlias(null, rawAlbumArtist);
+            if (artistAlias != null
+                    && isAliasObjectAllowedFast(cfg, artistAlias)
+                    && isAllowedForWesternGuard(artistAlias, null, rawAlbumArtist)) {
+                String candidate = AmppReflect.getStringFieldFast(aliasArtistField, artistAlias);
+                if (isBlank(candidate)) {
+                    candidate = AmppReflect.getStringFieldFast(aliasTitleField, artistAlias);
+                }
+                if (!isBlank(candidate)) {
+                    resolvedArtist = candidate.trim();
+                }
+            }
+        }
+        if (isBlank(resolvedArtist) && albumEntity != null) {
+            String curArtist = currentAlbumArtistName(albumEntity);
+            if (!isBlank(curArtist)) {
+                resolvedArtist = curArtist.trim();
+            }
+        }
+        String cleanAlbum = trackAlbum.trim();
+        String cleanArtist = resolvedArtist == null ? "" : resolvedArtist;
+        Object synthesized = handles.createAlias(cleanAlbum, cleanArtist, language.trim(), cleanAlbum);
+        if (synthesized == null) {
+            return;
+        }
+        handles.putPersistentOriginalEntity("ALBUM", albumMediaId, synthesized);
+        handles.rememberOriginalMetadata(albumMediaId, synthesized, true);
+        handles.applyAliasToEntityRefs(albumMediaId, synthesized);
+        handles.refreshDataBindings(albumMediaId, synthesized);
+        recordAliasInSearchIndex(albumMediaId, rawAlbumName, rawAlbumArtist, rawAlbumName, synthesized);
+        context.log("Persisted track-derived album alias: id=" + albumMediaId + ", album=" + cleanAlbum + ", lang=" + language.trim(), null);
     }
 
     private static boolean isLikelyCollaborationArtist(String artist) {
@@ -5610,7 +6111,7 @@ final class TitleScopeHooks {
                 } else if ("SONG".equals(kind)) {
                     boolean isJaCtx = ScopeConfig.isJapaneseLanguage(
                             handles.lookupKnownOriginalLanguage(null, rawArtist));
-                    if (cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, isJaCtx)) {
+                    if (isJaCtx && cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, true)) {
                         markJapaneseTrackId(mediaId);
                     }
                     songIdsToSchedule.add(mediaId);
@@ -6703,11 +7204,31 @@ final class TitleScopeHooks {
             String rawArtist = raw != null ? raw[1] : null;
             String rawAlbum = raw != null ? raw[2] : null;
 
+            String expectedLangForItem = (item.sameArtist && !isBlank(artistLang)) ? artistLang : null;
+            Object preCheckOrig = handles.originalMetadata(mediaId);
+            if (preCheckOrig != null && isConflictingAliasForContext(
+                    handles, mediaId, preCheckOrig, rawTitle, rawArtist, expectedLangForItem)) {
+                if ("ALBUM".equals(kind)) {
+                    evictPollutedAlbumForIds(handles, mediaId, altIds, preCheckOrig, rawTitle);
+                } else {
+                    evictPollutedAliasForId(handles, mediaId, preCheckOrig, rawTitle, false);
+                }
+            }
+
             registerArtistEntityWithAmpp(handles, mediaId, entity, attrs, kind);
             handles.mergeLookupIds(mediaId, allIds);
             handles.markCatalogContent(mediaId);
 
             Object alias = lookupInMemoryRecentAlias(handles, cfg, mediaId, altIds, kind, rawTitle, rawArtist);
+            if (alias != null && isConflictingAliasForContext(
+                    handles, mediaId, alias, rawTitle, rawArtist, expectedLangForItem)) {
+                if ("ALBUM".equals(kind)) {
+                    evictPollutedAlbumForIds(handles, mediaId, altIds, alias, rawTitle);
+                } else {
+                    evictPollutedAliasForId(handles, mediaId, alias, rawTitle, false);
+                }
+                alias = null;
+            }
             if (alias != null) {
                 preHitCount++;
                 if (!handles.hasOriginalMetadata(mediaId) && aliasMatchesEntityKind(alias, kind)) {
@@ -6728,8 +7249,9 @@ final class TitleScopeHooks {
                             || (item.sameArtist && ScopeConfig.isJapaneseLanguage(artistLang))
                             || ScopeConfig.isJapaneseLanguage(
                                     handles.lookupKnownOriginalLanguage(null, rawArtist));
-                    boolean candidateJapanese = cfg.shouldProbeJapaneseHanCandidate(
-                            rawTitle, rawArtist, null, songJaContext);
+                    boolean songChineseOrKoreanGenre = !songJaContext && hasChineseOrKoreanGenre(itemGenres);
+                    boolean candidateJapanese = !songChineseOrKoreanGenre
+                            && cfg.shouldProbeJapaneseHanCandidate(rawTitle, rawArtist, null, songJaContext);
                     boolean candidateWestern = cfg.allowEnglish
                             && !songJaContext
                             && !(item.sameArtist && ScopeConfig.isJapaneseLanguage(artistLang))
@@ -6741,7 +7263,7 @@ final class TitleScopeHooks {
                             && (ScopeConfig.containsHan(rawTitle)
                                 || ScopeConfig.containsHan(rawArtist)
                                 || (item.sameArtist && "en-US".equals(artistLang)));
-                    if (candidateJapanese) {
+                    if (candidateJapanese && songJaContext) {
                         markJapaneseTrackId(mediaId);
                     }
                     if (candidateWestern) {
@@ -8930,6 +9452,8 @@ final class TitleScopeHooks {
         final Object contentItemHooks;
         final Object metadataRegistrationCoordinator;
         final Object metadataApplier;
+        final Object dataBindingHooks;
+        final Method dataBindingRefreshMethod;
         final Handler mainHandler;
 
         final Method resScheduleMethod;
@@ -8953,6 +9477,7 @@ final class TitleScopeHooks {
         final Method storeIsOriginalResolvedMethod;
         final Method storeResetOriginalResolutionStateMethod;
         final Method storeMarkCatalogContentMethod;
+        final Method storeAssociatedArtistIdsMethod;
         final Method contentItemMediaIdMethod;
         final Method regRegisterPlaybackItemMethod;
         final Method applierApplyPlaybackItemMethod;
@@ -8964,7 +9489,10 @@ final class TitleScopeHooks {
         final ConcurrentHashMap<?, ?> storeAccountMetadataMap;
         final Object persistentOriginalCache;
         final Method originalCacheCachedMethod;
+        final Method originalCachePutMethod;
+        final Method originalCacheRemoveMethod;
         final Map<?, ?> originalCacheMemoryMap;
+        final Constructor<?> aliasCtor;
         final Constructor<?> accountMetaCtor;
         final Field accountTitleField;
         final Field accountArtistField;
@@ -8999,6 +9527,8 @@ final class TitleScopeHooks {
                 Object contentItemHooks,
                 Object metadataRegistrationCoordinator,
                 Object metadataApplier,
+                Object dataBindingHooks,
+                Method dataBindingRefreshMethod,
                 Handler mainHandler,
                 Method resScheduleMethod,
                 Method resEnsureOverrideMethod,
@@ -9021,6 +9551,7 @@ final class TitleScopeHooks {
                 Method storeIsOriginalResolvedMethod,
                 Method storeResetOriginalResolutionStateMethod,
                 Method storeMarkCatalogContentMethod,
+                Method storeAssociatedArtistIdsMethod,
                 Method contentItemMediaIdMethod,
                 Method regRegisterPlaybackItemMethod,
                 Method applierApplyPlaybackItemMethod,
@@ -9031,7 +9562,10 @@ final class TitleScopeHooks {
                 ConcurrentHashMap<?, ?> storeAccountMetadataMap,
                 Object persistentOriginalCache,
                 Method originalCacheCachedMethod,
+                Method originalCachePutMethod,
+                Method originalCacheRemoveMethod,
                 Map<?, ?> originalCacheMemoryMap,
+                Constructor<?> aliasCtor,
                 Constructor<?> accountMetaCtor,
                 Field accountTitleField,
                 Field accountArtistField,
@@ -9064,6 +9598,8 @@ final class TitleScopeHooks {
             this.contentItemHooks = contentItemHooks;
             this.metadataRegistrationCoordinator = metadataRegistrationCoordinator;
             this.metadataApplier = metadataApplier;
+            this.dataBindingHooks = dataBindingHooks;
+            this.dataBindingRefreshMethod = dataBindingRefreshMethod;
             this.mainHandler = mainHandler;
             this.resScheduleMethod = resScheduleMethod;
             this.resEnsureOverrideMethod = resEnsureOverrideMethod;
@@ -9086,6 +9622,7 @@ final class TitleScopeHooks {
             this.storeIsOriginalResolvedMethod = storeIsOriginalResolvedMethod;
             this.storeResetOriginalResolutionStateMethod = storeResetOriginalResolutionStateMethod;
             this.storeMarkCatalogContentMethod = storeMarkCatalogContentMethod;
+            this.storeAssociatedArtistIdsMethod = storeAssociatedArtistIdsMethod;
             this.contentItemMediaIdMethod = contentItemMediaIdMethod;
             this.regRegisterPlaybackItemMethod = regRegisterPlaybackItemMethod;
             this.applierApplyPlaybackItemMethod = applierApplyPlaybackItemMethod;
@@ -9096,7 +9633,10 @@ final class TitleScopeHooks {
             this.storeAccountMetadataMap = storeAccountMetadataMap;
             this.persistentOriginalCache = persistentOriginalCache;
             this.originalCacheCachedMethod = originalCacheCachedMethod;
+            this.originalCachePutMethod = originalCachePutMethod;
+            this.originalCacheRemoveMethod = originalCacheRemoveMethod;
             this.originalCacheMemoryMap = originalCacheMemoryMap;
+            this.aliasCtor = aliasCtor;
             this.accountMetaCtor = accountMetaCtor;
             this.accountTitleField = accountTitleField;
             this.accountArtistField = accountArtistField;
@@ -9166,6 +9706,12 @@ final class TitleScopeHooks {
                 Method applierPlaybackM = applier != null
                         ? AmppReflect.findMethodInHierarchy(applier.getClass(), "applyAliasToPlaybackItem", 3)
                         : null;
+                Object dataBindingHooksObj = applier != null
+                        ? AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(applier.getClass(), "dataBindingHooks"), applier)
+                        : null;
+                Method dataBindingRefreshM = dataBindingHooksObj != null
+                        ? AmppReflect.findMethodInHierarchy(dataBindingHooksObj.getClass(), "refreshDataBindings", 2)
+                        : null;
 
                 Handler handler = null;
                 if (runtimeObj != null) {
@@ -9199,10 +9745,26 @@ final class TitleScopeHooks {
                 Method origCacheCachedM = persistentOriginalCacheObj != null
                         ? AmppReflect.findMethodInHierarchy(persistentOriginalCacheObj.getClass(), "cached", 1)
                         : null;
+                Method origCachePutM = persistentOriginalCacheObj != null
+                        ? AmppReflect.findMethodInHierarchy(persistentOriginalCacheObj.getClass(), "put", 2)
+                        : null;
+                Method origCacheRemoveM = persistentOriginalCacheObj != null
+                        ? AmppReflect.findMethodInHierarchy(persistentOriginalCacheObj.getClass(), "remove", 1)
+                        : null;
                 Object memCacheObj = persistentOriginalCacheObj != null
                         ? AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(persistentOriginalCacheObj.getClass(), "memoryCache"), persistentOriginalCacheObj)
                         : null;
                 Map<?, ?> origCacheMemMap = memCacheObj instanceof Map<?, ?> ? (Map<?, ?>) memCacheObj : null;
+
+                Class<?> aliasCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ALIAS);
+                Constructor<?> aliasCtor = null;
+                if (aliasCls != null) {
+                    try {
+                        aliasCtor = aliasCls.getDeclaredConstructor(String.class, String.class, String.class, String.class);
+                        aliasCtor.setAccessible(true);
+                    } catch (Throwable ignored) {
+                    }
+                }
 
                 Class<?> accountMetaCls = AmppReflect.loadClassOrNull(amppLoader, CLS_ACCOUNT_METADATA);
                 Constructor<?> accCtor = null;
@@ -9245,6 +9807,8 @@ final class TitleScopeHooks {
                         itemHooks,
                         regCoord,
                         applier,
+                        dataBindingHooksObj,
+                        dataBindingRefreshM,
                         handler,
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "schedule", 3),
                         AmppReflect.findMethodInHierarchy(resCoord.getClass(), "ensureOverride", 4),
@@ -9267,6 +9831,7 @@ final class TitleScopeHooks {
                         AmppReflect.findMethodInHierarchy(store.getClass(), "isOriginalResolved", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "resetOriginalResolutionState", 1),
                         AmppReflect.findMethodInHierarchy(store.getClass(), "markCatalogContent", 1),
+                        AmppReflect.findMethodInHierarchy(store.getClass(), "associatedArtistIds", 1),
                         contentItemMediaIdM,
                         regPlaybackM,
                         applierPlaybackM,
@@ -9277,7 +9842,10 @@ final class TitleScopeHooks {
                         asConcurrentMap(AmppReflect.getFieldFast(AmppReflect.findFieldInHierarchy(store.getClass(), "accountMetadataValues"), store)),
                         persistentOriginalCacheObj,
                         origCacheCachedM,
+                        origCachePutM,
+                        origCacheRemoveM,
                         origCacheMemMap,
+                        aliasCtor,
                         accCtor,
                         accTitleF,
                         accArtistF,
@@ -9480,6 +10048,117 @@ final class TitleScopeHooks {
             if (storeRememberOriginalMetadataMethod != null && mediaId != null && alias != null) {
                 invokeSafe(storeRememberOriginalMetadataMethod, metadataStore, mediaId, alias, Boolean.valueOf(confirmed));
             }
+        }
+
+        void removeOriginalMetadata(String mediaId) {
+            if (storeOriginalMetadataMap != null && mediaId != null) {
+                storeOriginalMetadataMap.remove(mediaId);
+            }
+        }
+
+        Object createAlias(String title, String artist, String language, String album) {
+            if (aliasCtor == null) {
+                return null;
+            }
+            try {
+                return aliasCtor.newInstance(
+                        title == null ? "" : title,
+                        artist == null ? "" : artist,
+                        language == null ? "" : language,
+                        album == null ? "" : album
+                );
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+
+        void putPersistentOriginalEntity(String entityKind, String mediaId, Object alias) {
+            if (persistentOriginalCache == null
+                    || originalCachePutMethod == null
+                    || alias == null
+                    || isBlank(entityKind)
+                    || !isPositiveDigits(mediaId)) {
+                return;
+            }
+            String key = formatOriginalEntityCacheKey(entityKind, mediaId);
+            if (key == null) {
+                return;
+            }
+            invokeSafe(originalCachePutMethod, persistentOriginalCache, key, alias);
+        }
+
+        void removePersistentOriginalEntity(String entityKind, String mediaId) {
+            if (persistentOriginalCache == null
+                    || originalCacheRemoveMethod == null
+                    || isBlank(entityKind)
+                    || !isPositiveDigits(mediaId)) {
+                return;
+            }
+            String key = formatOriginalEntityCacheKey(entityKind, mediaId);
+            if (key == null) {
+                return;
+            }
+            invokeSafe(originalCacheRemoveMethod, persistentOriginalCache, key);
+        }
+
+        void evictPersistentOriginalEntity(String entityKind, String mediaId) {
+            if (persistentOriginalCache == null
+                    || originalCacheRemoveMethod == null
+                    || isBlank(entityKind)
+                    || !isPositiveDigits(mediaId)) {
+                return;
+            }
+            String trimmedId = mediaId.trim();
+            String directKey = formatOriginalEntityCacheKey(entityKind, trimmedId);
+            if (directKey != null) {
+                invokeSafe(originalCacheRemoveMethod, persistentOriginalCache, directKey);
+            }
+            String normKind = entityKind.trim().toUpperCase(Locale.ROOT);
+            String legacyType = null;
+            if ("ALBUM".equals(normKind) || "ENTITY_ALBUM".equals(normKind)) {
+                legacyType = "ALBUM";
+            } else if ("ARTIST".equals(normKind) || "ENTITY_ARTIST".equals(normKind)) {
+                legacyType = "ARTIST";
+            } else if ("SONG".equals(normKind) || "ENTITY_SONG".equals(normKind) || "VERIFIED_SONG".equals(normKind)) {
+                legacyType = "SONG";
+            }
+            if (legacyType != null) {
+                String[] legacyLangs = new String[]{
+                        "en-US", "en-us", "ja-JP", "ja-jp", "ko-KR", "ko-kr",
+                        "zh-Hans-CN", "zh-CN", "zh-cn", "zh-hans-cn"
+                };
+                for (String lang : legacyLangs) {
+                    invokeSafe(originalCacheRemoveMethod, persistentOriginalCache,
+                            "V2:" + legacyType + ":" + lang + ":" + trimmedId);
+                }
+            }
+        }
+
+        Collection<String> associatedArtistIds(String mediaId) {
+            if (metadataStore == null || storeAssociatedArtistIdsMethod == null || isBlank(mediaId)) {
+                return Collections.emptyList();
+            }
+            Object res = invokeSafe(storeAssociatedArtistIdsMethod, metadataStore, mediaId.trim());
+            if (!(res instanceof Collection<?>)) {
+                return Collections.emptyList();
+            }
+            List<String> out = null;
+            for (Object item : (Collection<?>) res) {
+                if (item instanceof String && !isBlank((String) item)) {
+                    if (out == null) {
+                        out = new ArrayList<>();
+                    }
+                    out.add(((String) item).trim());
+                }
+            }
+            return out != null ? out : Collections.emptyList();
+        }
+
+        void refreshDataBindings(String mediaId, Object alias) {
+            if (dataBindingHooks == null || dataBindingRefreshMethod == null || isBlank(mediaId) || alias == null) {
+                return;
+            }
+            invokeSafe(dataBindingRefreshMethod, dataBindingHooks, mediaId.trim(), alias);
         }
 
         void mergeLookupIds(String mediaId, Collection<String> lookupIds) {

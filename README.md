@@ -4,7 +4,7 @@
 
 ---
 
-## 核心功能（截至 v1.4.2）
+## 核心功能（截至 v1.4.3）
 
 1. **自定义原地区语言白名单**
    * 支持独立开关：`日语 (ja-JP)`、`韩语 (ko-KR)`、`中文 / 华语 (zh-Hans-CN)`、`欧美英文原名 (en-US)`、`其他非拉丁语系`（泰语、俄语、阿拉伯语、印地语等）。
@@ -12,7 +12,7 @@
    * **欧美英文原名还原（`en-US`）**：可将中文区翻译过的欧美艺人、曲目与专辑名（如“布兰妮·斯皮尔斯” → `Britney Spears`、“艾薇儿” → `Avril Lavigne`、“加州旅馆” → `Hotel California`、“彻夜狂欢舞林帖” → `Animal + Cannibal` 等）还原为英文原名，同时严格按 ISRC、流派与字符集保护中日韩歌曲，避免误伤日语/韩语/华语标题。
 2. **触发条件与缓存过滤**
    * **仅修正罗马音 / 拉丁标题**：当原账号下标题已包含假名、汉字或谚文时跳过原地区查询，仅处理纯拉丁转写标题（对于开启 `en-US` 还原且无中日韩流派的欧美翻译内容，以及开启“还原日语中文译名”且命中日语上下文的纯汉字标题仍会自动放行）。
-   * **还原日语中文译名**（默认开启，需同时开启 `日语 (ja-JP)`）：针对已被中文区翻译成纯汉字的日语曲目/专辑（如 `きのこ帝国` 专辑中的“停表错觉”“尤里卡”，或日语专辑中的“那个夏天”“汤婆婆”等），在命中日语上下文（艺人/专辑含假名、已知日语艺人、`JP` 前缀 ISRC 或日系/动漫流派）时放行原地区查询，同时避免误伤普通华语歌曲。
+   * **还原日语中文译名**（默认开启，需同时开启 `日语 (ja-JP)`）：针对已被中文区翻译成纯汉字的日语曲目/专辑（如 `きのこ帝国` 专辑中的“停表错觉”“尤里卡”，或日语专辑中的“那个夏天”“汤婆婆”等），现已支持**全页面生效**（歌单、正在播放/播放页、搜索、主页、资料库、艺人页与专辑页），在非显式华语/韩语流派下放行原地区探测并收紧置信判定；同时自动过滤冲突的英文回退/缓存标题，优先用曲目 `JP` ISRC 查得的原版日文专辑名回填持久化。
    * **过滤已缓存的非白名单结果**：启动及配置变更时自动清理内存中的非白名单语言条目，并拦截 `isAcceptableOriginalAlias`，防止 SQLite 中此前缓存的韩语等非白名单别名继续显示。
 3. **专辑页（`collection2` Compose 专辑页）曲目与底部推荐区块自动修正**
    * 监听 `BaseCollectionViewModel.setData` 与 `apply` 回调，点进专辑页后自动按 `ORIGINAL_FIRST` 触发曲目解析，并在曲目或流派/ISRC 确认语言后联动修正专辑头标题与艺人。
@@ -79,7 +79,7 @@
   * `AppleInternalCatalogResolver$Companion`：`storefrontForOriginalLanguage`、`isAcceptableOriginalAlias`、`languageTagsForOriginalMetadata`、`isConfidentOriginalSongAlias`（语言白名单、缓存过滤与欧美英文置信判定）
   * `AppleOriginalMetadataPolicy`：`shouldProbeCjkOriginalMetadata`（纯拉丁/罗马音标题与欧美候选过滤）
   * `AppleLibrarySurfaceHooks` / `AppleInAppMetadataResolutionCoordinator` / `AppleInAppMetadataRegistrationCoordinator`：一次性自关闭 `observe`，仅用于捕获 `HleMetadataSurfaceBridge`
-  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`：只读 `observe`，驱动专辑页、底部区块与资料库列表的增量重绘，通知艺人动态重排并记录搜索索引
+  * `AppleMetadataOverrideApplicationCoordinator.apply(8)`：链式拦截（`intercept`），拦截冲突的 `en-US` 缓存与 `ja-JP` 英文回退标题并驱动专辑页、底部区块与资料库列表增量重绘、通知艺人动态重排与记录搜索索引；同时拦截 `rememberOriginalLanguageForArtist` 防止欧美发行专辑覆盖已确认的日区/非英语艺人地区语言
   * `com.apple.android.music.collection2.viewmodel.BaseCollectionViewModel` / `AlbumViewModel`：`setData` / `onCleared` + `refreshState()` / `publishHeader()` / `getSortedViews()`（同步预应用缓存、跨版本 ID/`formerIds` 桥接、底部推荐区块修正与在线目录完整保留）
   * `com.apple.android.music.library.fragments.LibraryDetailsPageFragment` / `LibraryRecentlyAddedFragment` / `LibraryFragment`：`onResume` / `onDestroyView`（资料库主页、最近添加及列表可见行防抖扫描、`getCloudId()` 目录 ID 提取、异步 SQLite 缓存恢复与 `ViewDataBinding` 重绑）
   * `com.apple.android.music.library2.LibraryMainContentEpoxyController` / `Typed5EpoxyController`：只读观察 `buildModels(5)`，针对资料库主页最近添加网格预应用内存缓存、异步恢复 SQLite（`V2:ALBUM:` / `V2:ARTIST:`）与触发原地区解析，并通过 `setData(5)` 安全触发 Epoxy 局部重建
@@ -93,6 +93,7 @@
 
 ## 版本更新记录
 
+* **v1.4.3**：① **还原日语中文译名扩展至全页面生效**：放宽非显式华语/韩语流派的纯汉字目录身份探测并收紧置信判定，现已覆盖歌单、正在播放/播放页、搜索、主页、资料库、艺人页与专辑页；② **拦截并清理冲突的英文缓存与回退标题**：修复吉卜力等国际版日区专辑在中文区误变为英文译名的问题，自动拦截并清理 SQLite/内存中已知非英语艺人与专辑的冲突 `en-US` 别名（含旧版带语言前缀键）及 `ja-JP` 纯拉丁回退别名，并从曲目 `JP` ISRC 解析结果回填持久化原版日文专辑名并即时刷新专辑头；③ **保护艺人原地区语言**：拦截 `rememberOriginalLanguageForArtist` 与艺人语言关联写入，防止单张欧美发行专辑将已确认的日区/非英语艺人（如久石譲）覆盖为 `en-US`。
 * **v1.4.2**：① 新增**还原日语中文译名**开关（默认开启，需同时开启日语白名单），在命中日语上下文（艺人/专辑含假名、已知日语艺人、`JP` 前缀 ISRC 或日系/动漫流派）时放行纯汉字日语译名（如「停表错觉」「那个夏天」「汤婆婆」等）的原地区还原，同时避免误伤华语歌曲；② 修复插件设置页顶栏折叠与内容穿透重叠问题（优先接入 AM++ 内置 `androidx.core.widget.NestedScrollView` 联动 `MiuixScrollBehavior` 与渐进毛玻璃顶栏，并开启容器裁剪防止内容覆盖状态栏与标题，保留 `PluginSettingsScrollBridge` 回退兼容）；③ 插件更名为**原地区标题增强**（保留原插件 ID `dev.amenhancer.plugin.titlescope`，支持无缝覆盖升级）。
 * **v1.4.1**：① 新增**艺人页与“查看全部”页面自动修正**（适配 Apple Music 7.1.0-1635 `GenericProfileViewModel` 的 `canvas` 嵌套区块、`PathRoomViewModel` 与旧版 `BaseProfileEpoxyController`，覆盖热门歌曲、专辑、单曲/EP、现场、合辑、精选、音乐视频与相似艺人，支持同艺人原地区语言联动与 Compose 原地刷新）；② 完善**资料库主页“最近添加”网格**适配（同时覆盖 `library2` Epoxy 与 `library3` Compose `LibraryComposeContentFragment`，绕过宿主冷启动 12 项截断限制，修正 V2 缓存键 `V2:ALBUM:` / `V2:ARTIST:` 并实现冷启动 SQLite 缓存恢复）。
 * **v1.4.0**：适配 **AM++ v1.7.5（Apple Music 7.1.0-1635 嵌入版，SDK v2）**，新增三项核心增强：① **资料库“最近添加”与资料库主页最近添加网格自动修正**（支持 `getCloudId()` 目录 ID 提取与专辑流派原地区直查）；② **专辑页底部区块自动修正**（覆盖 `more-by-artist`、`you-might-also-like`、`other-versions`、`appears-on`、`related-videos`、`video-extras`、`audio-extras`，同步更新“更多作品”标题并通过版本化 `sortedViews` 触发 Compose 刷新）；③ **资料库-艺人页按修正后艺人名重新排序与首字母分组**（基于 ICU `AlphabeticIndex` / `Collator` 与结构化数据源适配，联动更新分组头与右侧 `FastScroller` 索引栏，新增 `optimizeArtistSorting` 开关）。

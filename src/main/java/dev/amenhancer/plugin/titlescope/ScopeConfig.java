@@ -323,6 +323,24 @@ public final class ScopeConfig {
         return containsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku");
     }
 
+    public static boolean isChineseOrKoreanGenre(String genre) {
+        if (genre == null) {
+            return false;
+        }
+        String norm = genre.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty()) {
+            return false;
+        }
+        return containsAnyMarker(
+                norm,
+                "k-pop", "korean", "韩国", "韓國", "韩语", "韓語",
+                "mandopop", "cantopop", "c-pop", "chinese",
+                "国语", "國語", "华语", "華語", "粤语", "粵語",
+                "中文", "香港", "台湾", "台灣", "中国", "中國",
+                "hong kong", "taiwan"
+        );
+    }
+
     public static boolean containsLatinLetter(String text) {
         if (text == null) {
             return false;
@@ -407,6 +425,49 @@ public final class ScopeConfig {
                 && !containsCjkKanaOrHangul(aliasTitle)
                 && containsLatinLetter(aliasTitle);
         return artistRestored || titleRestored;
+    }
+
+    /**
+     * Detects Apple Music international-ID {@code ja-JP} responses that fall back to a
+     * pure-Latin English title (e.g. {@code "Princess Mononoke (Original Soundtrack)"})
+     * when replacing a Han-only localized title (e.g. {@code "幽灵公主动画电影原声带"}).
+     */
+    public static boolean isSuspiciousJapaneseLatinFallback(
+            String language,
+            String aliasTitle,
+            String rawLocalizedTitle
+    ) {
+        if (!isJapaneseLanguage(language)) {
+            return false;
+        }
+        if (rawLocalizedTitle == null || rawLocalizedTitle.trim().isEmpty()) {
+            return false;
+        }
+        if (!containsHan(rawLocalizedTitle) || containsKana(rawLocalizedTitle)) {
+            return false;
+        }
+        if (aliasTitle == null || aliasTitle.trim().isEmpty()) {
+            return false;
+        }
+        return containsLatinLetter(aliasTitle) && !containsCjkKanaOrHangul(aliasTitle);
+    }
+
+    /**
+     * Detects an {@code en-US} / English alias conflicting with a known non-English original
+     * region language (e.g. an old cached {@code en-US} album alias for a confirmed {@code ja-JP}
+     * artist such as Joe Hisaishi / 久石譲).
+     */
+    public static boolean isConflictingEnglishAliasForKnownLanguage(
+            String aliasLanguage,
+            String knownNonEnglishLanguage
+    ) {
+        if (!isEnglishLanguage(aliasLanguage)) {
+            return false;
+        }
+        if (knownNonEnglishLanguage == null || knownNonEnglishLanguage.trim().isEmpty()) {
+            return false;
+        }
+        return !isEnglishLanguage(knownNonEnglishLanguage);
     }
 
     public static boolean isConfidentEnglishSongAlias(
@@ -505,8 +566,10 @@ public final class ScopeConfig {
 
     /**
      * Checks whether a Han-only (no Kana) title should bypass {@link #romajiOnly} so
-     * Chinese-localized Japanese track titles (e.g. "停表错觉", "那个夏天") can be restored
-     * to original Japanese without touching ordinary Chinese songs.
+     * Chinese-localized Japanese track titles (e.g. "停表错觉", "那个夏天") can proceed
+     * to AM++'s catalog identity lookup and be restored when confirmed as Japanese
+     * (by {@code JP} ISRC or Japanese catalog genre), across playlists, playback,
+     * search, home, library, artist, and album pages.
      */
     public boolean shouldProbeJapaneseHanCandidate(
             String title,
@@ -523,7 +586,10 @@ public final class ScopeConfig {
         if (!containsHan(title) || containsKana(title)) {
             return false;
         }
-        return isJapaneseContext || containsKana(artist) || isJapaneseGenre(genre);
+        if (isJapaneseContext || containsKana(artist) || isJapaneseGenre(genre)) {
+            return true;
+        }
+        return !isChineseOrKoreanGenre(genre);
     }
 
     public String inferOriginalLanguage(Collection<String> genres, Collection<String> isrcs) {
