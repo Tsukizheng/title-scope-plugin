@@ -17,6 +17,7 @@ import dev.amenhancer.plugin.api.PluginRegistration;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Executable;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -41,6 +42,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Installs AM++ internal metadata hooks using ONLY low-frequency policy/source boundaries,
@@ -408,6 +411,21 @@ final class TitleScopeHooks {
     private final ConcurrentHashMap<String, WeakReference<ArtistProfileSession>> artistProfileSessionByMediaId =
             new ConcurrentHashMap<>();
     private volatile int artistProfileHookCount = 0;
+
+    // Compose PathRoomViewModel (room2) StateFlow -> a$c refresh cache
+    private static final Pattern PATH_ROOM_ARTIST_ID_PATTERN =
+            Pattern.compile("/artists/([0-9]+)(?:/|$|\\?)");
+    private static final long PATH_ROOM_REFRESH_DEBOUNCE_MS = 80L;
+    private static final long PATH_ROOM_REFRESH_RETRY_MS = 120L;
+    private static final int MAX_PATH_ROOM_REFRESH_RETRIES = 5;
+    private volatile Method pathRoomGetUiStateFlowMethod;
+    private volatile Field pathRoomInnerFlowField;
+    private volatile Method pathRoomMutableFlowGetMethod;
+    private volatile Method pathRoomMutableFlowSetMethod;
+    private volatile Class<?> pathRoomSuccessStateCls;
+    private volatile Constructor<?> pathRoomSuccessStateCtor;
+    private volatile Field[] pathRoomSuccessStateFields;
+    private volatile int pathRoomListFieldIndex = 3;
 
     // Apple Music 7.1.0 library search reverse-lookup handles & state
     private volatile Method svSearchForPatternMethod;
@@ -1012,6 +1030,15 @@ final class TitleScopeHooks {
             return false;
         }
         PluginRegistration reg = context.getHooks().observe(method, PluginHooks.PRIORITY_DEFAULT, observer);
+        registrations.add(reg);
+        return true;
+    }
+
+    private boolean registerObserveExecutable(Executable executable, PluginObserver observer) {
+        if (executable == null) {
+            return false;
+        }
+        PluginRegistration reg = context.getHooks().observe(executable, PluginHooks.PRIORITY_DEFAULT, observer);
         registrations.add(reg);
         return true;
     }
@@ -6437,6 +6464,53 @@ final class TitleScopeHooks {
         return entityType.trim().toLowerCase(Locale.ROOT).startsWith("canvas-shelves-");
     }
 
+    static String extractArtistIdFromPath(String path) {
+        if (isBlank(path)) {
+            return null;
+        }
+        Matcher matcher = PATH_ROOM_ARTIST_ID_PATTERN.matcher(path);
+        if (matcher.find()) {
+            String id = matcher.group(1);
+            return !isBlank(id) ? id : null;
+        }
+        return null;
+    }
+
+    static boolean isArtistSingleShelfPath(String path) {
+        if (isBlank(path) || extractArtistIdFromPath(path) == null) {
+            return false;
+        }
+        String lower = path.trim().toLowerCase(Locale.ROOT);
+        if (isArtistProfileCrossArtistShelf(lower)) {
+            return false;
+        }
+        return lower.contains("/view/singles")
+                || lower.contains("/view/full-albums")
+                || lower.contains("/view/live-albums")
+                || lower.contains("/view/compilation-albums")
+                || lower.contains("/view/featured-albums")
+                || lower.contains("/view/top-songs")
+                || lower.contains("/view/top-music-videos")
+                || lower.contains("/view/music-videos")
+                || lower.contains("/view/essential-albums")
+                || lower.contains("/view/latest-release")
+                || lower.contains("/albums")
+                || lower.contains("/songs")
+                || lower.contains("/music-videos");
+    }
+
+    static boolean isItemArtistMatchingRoomArtist(String itemArtist, String roomArtist) {
+        if (isBlank(itemArtist) || isBlank(roomArtist)) {
+            return false;
+        }
+        String itemLower = itemArtist.trim().toLowerCase(Locale.ROOT);
+        String roomLower = roomArtist.trim().toLowerCase(Locale.ROOT);
+        if (itemLower.equals(roomLower)) {
+            return true;
+        }
+        return roomLower.length() >= 2 && itemLower.contains(roomLower);
+    }
+
     private static final class ArtistShelfItem {
         final Object entity;
         final String kind;
@@ -6454,6 +6528,10 @@ final class TitleScopeHooks {
     private static final class ArtistProfileSession {
         final WeakReference<Object> ownerRef;
         final boolean isComposeProfile;
+        final boolean isPathRoom;
+        volatile String roomPath;
+        volatile String roomArtistId;
+        volatile boolean isCrossArtistRoom;
         volatile String artistMediaId;
         volatile String rawArtistName;
         volatile String resolvedArtistLang;
@@ -6465,11 +6543,19 @@ final class TitleScopeHooks {
         final Set<String> pendingSameArtistAlbumIds = ConcurrentHashMap.newKeySet();
         final AtomicBoolean artistHeaderTriggered = new AtomicBoolean(false);
         final AtomicBoolean summaryLogged = new AtomicBoolean(false);
+        final AtomicLong roomStateVersion = new AtomicLong(0L);
+        final AtomicBoolean roomRefreshPending = new AtomicBoolean(false);
+        final AtomicInteger roomRefreshRetryCount = new AtomicInteger(0);
         volatile int bridgeRetryCount = 0;
 
         ArtistProfileSession(Object owner, boolean isComposeProfile) {
+            this(owner, isComposeProfile, false);
+        }
+
+        ArtistProfileSession(Object owner, boolean isComposeProfile, boolean isPathRoom) {
             this.ownerRef = new WeakReference<>(owner);
             this.isComposeProfile = isComposeProfile;
+            this.isPathRoom = isPathRoom;
         }
     }
 
@@ -6556,50 +6642,104 @@ final class TitleScopeHooks {
             context.log("artistProfile: GenericProfileViewModel not found", null);
         }
 
-        // 2. "See All" pages opened from Artist shelves (PathRoomViewModel.prepareEntities)
+        // 2. "See All" pages opened from Artist shelves (room2.PathRoomViewModel)
         Class<?> pathRoomVmCls = AmppReflect.loadClassOrNull(hostLoader, CLS_PATH_ROOM_VIEW_MODEL);
         if (pathRoomVmCls != null) {
-            List<Method> prepareMethods = AmppReflect.findMethods(pathRoomVmCls, "prepareEntities", 1);
-            for (Method m : prepareMethods) {
-                if (registerObserve(m, new PluginObserver() {
-                    @Override
-                    public void after(PluginObservation call) {
-                        try {
-                            if (call.getThrowable() != null || !configRef.get().optimizeAlbumPage) {
-                                return;
-                            }
-                            Object vm = call.getReceiver();
-                            Object result = call.getResult();
-                            if (vm == null || !(result instanceof Iterable<?>)) {
-                                return;
-                            }
-                            List<Object> snapshot = new ArrayList<>();
-                            for (Object entity : (Iterable<?>) result) {
-                                if (entity != null) {
-                                    snapshot.add(entity);
-                                    if (snapshot.size() >= MAX_ARTIST_PROFILE_ITEMS) {
-                                        break;
+            pathRoomGetUiStateFlowMethod = AmppReflect.findMethodInHierarchy(pathRoomVmCls, "getRoomUiStateFlow", 0);
+            for (Constructor<?> ctor : pathRoomVmCls.getDeclaredConstructors()) {
+                Class<?>[] params = ctor.getParameterTypes();
+                if (params.length == 3 && params[0] == String.class && Map.class.isAssignableFrom(params[1])) {
+                    if (registerObserveExecutable(ctor, new PluginObserver() {
+                        @Override
+                        public void after(PluginObservation call) {
+                            try {
+                                if (call.getThrowable() != null) {
+                                    return;
+                                }
+                                Object vm = call.getReceiver();
+                                Object[] args = call.getArguments();
+                                if (vm == null || args == null || args.length < 1 || !(args[0] instanceof String)) {
+                                    return;
+                                }
+                                String path = ((String) args[0]).trim();
+                                if (isBlank(path)) {
+                                    return;
+                                }
+                                ArtistProfileSession session = getOrCreateArtistProfileSession(vm, false, true);
+                                session.roomPath = path;
+                                session.isCrossArtistRoom = isArtistProfileCrossArtistShelf(path);
+                                String roomArtistId = extractArtistIdFromPath(path);
+                                if (!isBlank(roomArtistId) && !session.isCrossArtistRoom) {
+                                    session.roomArtistId = roomArtistId;
+                                    session.artistMediaId = roomArtistId;
+                                    WeakReference<ArtistProfileSession> artistRef =
+                                            artistProfileSessionByMediaId.get(roomArtistId);
+                                    ArtistProfileSession artistSession = artistRef != null ? artistRef.get() : null;
+                                    if (artistSession != null) {
+                                        ScopeConfig cfg = configRef.get();
+                                        if (isBlank(session.rawArtistName) && !isBlank(artistSession.rawArtistName)) {
+                                            session.rawArtistName = artistSession.rawArtistName;
+                                        }
+                                        if (isBlank(session.resolvedArtistLang)
+                                                && !isBlank(artistSession.resolvedArtistLang)
+                                                && cfg.isLanguageAllowed(artistSession.resolvedArtistLang)) {
+                                            session.resolvedArtistLang = artistSession.resolvedArtistLang;
+                                        }
                                     }
                                 }
+                            } catch (Throwable err) {
+                                context.log("pathRoom ctor after error", err);
                             }
-                            if (snapshot.isEmpty()) {
-                                return;
-                            }
-                            ArtistProfileSession session = getOrCreateArtistProfileSession(vm, false);
-                            BridgeHandles handles = bridgeHandles;
-                            if (handles != null) {
-                                preApplyRoomEntitiesSync(handles, configRef.get(), session, snapshot);
-                            }
-                            getMainHandler().post(() -> {
-                                try {
-                                    processPathRoomEntitiesAsync(session, snapshot);
-                                } catch (Throwable err) {
-                                    context.log("pathRoom process error", err);
-                                }
-                            });
-                        } catch (Throwable err) {
-                            context.log("pathRoom prepareEntities after error", err);
                         }
+                    })) {
+                        artistProfileHookCount++;
+                    }
+                    break;
+                }
+            }
+            List<Method> prepareMethods = AmppReflect.findMethods(pathRoomVmCls, "prepareEntities", 1);
+            for (Method m : prepareMethods) {
+                if (registerIntercept(m, PluginHooks.PRIORITY_DEFAULT, chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (!cfg.optimizeAlbumPage || !(result instanceof List<?>)) {
+                            return result;
+                        }
+                        Object vm = chain.getThisObject();
+                        List<?> listResult = (List<?>) result;
+                        if (vm == null || listResult.isEmpty()) {
+                            return result;
+                        }
+                        List<Object> snapshot = new ArrayList<>();
+                        for (Object entity : listResult) {
+                            if (entity != null) {
+                                snapshot.add(entity);
+                                if (snapshot.size() >= MAX_ARTIST_PROFILE_ITEMS) {
+                                    break;
+                                }
+                            }
+                        }
+                        if (snapshot.isEmpty()) {
+                            return result;
+                        }
+                        ArtistProfileSession session = getOrCreateArtistProfileSession(vm, false, true);
+                        BridgeHandles handles = bridgeHandles;
+                        if (handles != null) {
+                            preApplyRoomEntitiesSync(handles, cfg, session, snapshot);
+                        }
+                        getMainHandler().post(() -> {
+                            try {
+                                processPathRoomEntitiesAsync(session, snapshot);
+                            } catch (Throwable err) {
+                                context.log("pathRoom process error", err);
+                            }
+                        });
+                        return new VersionedSectionList<>(
+                                session.roomStateVersion.incrementAndGet(), listResult);
+                    } catch (Throwable err) {
+                        context.log("pathRoom prepareEntities intercept error", err);
+                        return result;
                     }
                 })) {
                     artistProfileHookCount++;
@@ -6667,12 +6807,20 @@ final class TitleScopeHooks {
     }
 
     private ArtistProfileSession getOrCreateArtistProfileSession(Object owner, boolean isComposeProfile) {
+        return getOrCreateArtistProfileSession(owner, isComposeProfile, false);
+    }
+
+    private ArtistProfileSession getOrCreateArtistProfileSession(
+            Object owner,
+            boolean isComposeProfile,
+            boolean isPathRoom
+    ) {
         synchronized (artistProfileSessionsByOwner) {
             ArtistProfileSession existing = artistProfileSessionsByOwner.get(owner);
             if (existing != null) {
                 return existing;
             }
-            ArtistProfileSession created = new ArtistProfileSession(owner, isComposeProfile);
+            ArtistProfileSession created = new ArtistProfileSession(owner, isComposeProfile, isPathRoom);
             artistProfileSessionsByOwner.put(owner, created);
             return created;
         }
@@ -6927,6 +7075,16 @@ final class TitleScopeHooks {
             ArtistProfileSession session,
             List<Object> entities
     ) {
+        String expectedRoomLang = null;
+        if (session != null && !session.isCrossArtistRoom) {
+            expectedRoomLang = !isBlank(session.resolvedArtistLang) ? session.resolvedArtistLang : null;
+            if (isBlank(expectedRoomLang) && !isBlank(session.roomArtistId)) {
+                expectedRoomLang = handles.lookupKnownOriginalLanguage(session.roomArtistId, session.rawArtistName);
+            }
+            if (!isBlank(expectedRoomLang) && !cfg.isLanguageAllowed(expectedRoomLang)) {
+                expectedRoomLang = null;
+            }
+        }
         for (Object entity : entities) {
             if (entity == null) {
                 continue;
@@ -6935,7 +7093,10 @@ final class TitleScopeHooks {
             if (kind == null) {
                 continue;
             }
-            preApplySingleArtistShelfItem(handles, cfg, session, new ArtistShelfItem(entity, kind, false, "room"));
+            boolean sameArtist = session != null && !session.isCrossArtistRoom && !"ARTIST".equals(kind);
+            preApplySingleArtistShelfItem(
+                    handles, cfg, session, new ArtistShelfItem(entity, kind, sameArtist, "room"),
+                    sameArtist ? expectedRoomLang : null);
         }
     }
 
@@ -6944,6 +7105,16 @@ final class TitleScopeHooks {
             ScopeConfig cfg,
             ArtistProfileSession session,
             ArtistShelfItem item
+    ) {
+        preApplySingleArtistShelfItem(handles, cfg, session, item, null);
+    }
+
+    private void preApplySingleArtistShelfItem(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            ArtistProfileSession session,
+            ArtistShelfItem item,
+            String expectedLang
     ) {
         Object attrs = invokeSafe(mediaEntityGetAttributesMethod, item.entity);
         if (attrs == null) {
@@ -6958,6 +7129,15 @@ final class TitleScopeHooks {
         String rawArtist = raw != null ? raw[1] : null;
         Set<String> altIds = collectAlternateEntityMediaIds(handles, item.entity, mediaId);
         Object alias = lookupInMemoryRecentAlias(handles, cfg, mediaId, altIds, item.kind, rawTitle, rawArtist);
+        if (alias != null && isConflictingAliasForContext(
+                handles, mediaId, alias, rawTitle, rawArtist, expectedLang)) {
+            if ("ALBUM".equals(item.kind)) {
+                evictPollutedAlbumForIds(handles, mediaId, altIds, alias, rawTitle);
+            } else {
+                evictPollutedAliasForId(handles, mediaId, alias, rawTitle, false);
+            }
+            alias = null;
+        }
         if (alias != null) {
             registerArtistEntityWithAmpp(handles, mediaId, item.entity, attrs, item.kind);
             applyAliasToRecentEntity(item.entity, alias, item.kind);
@@ -7060,6 +7240,7 @@ final class TitleScopeHooks {
         int artistSampleCount = 0;
         boolean mixedArtists = false;
         List<ArtistShelfItem> rawItems = new ArrayList<>();
+        List<String> rawItemArtists = new ArrayList<>();
         for (Object entity : entities) {
             if (entity == null) {
                 continue;
@@ -7068,14 +7249,15 @@ final class TitleScopeHooks {
             if (kind == null) {
                 continue;
             }
+            String itemArtist = null;
             if (!"ARTIST".equals(kind)) {
                 Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
                 String[] snap = attrs != null ? handles.attributeSnapshot(attrs) : null;
-                String artist = firstNonBlank(snap != null ? snap[1] : null,
+                itemArtist = firstNonBlank(snap != null ? snap[1] : null,
                         attrs != null ? invokeString(attributesGetArtistNameMethod, attrs) : null,
                         null);
-                if (!isBlank(artist)) {
-                    String trimmed = artist.trim();
+                if (!isBlank(itemArtist)) {
+                    String trimmed = itemArtist.trim();
                     artistSampleCount++;
                     if (dominantArtist == null) {
                         dominantArtist = trimmed;
@@ -7085,21 +7267,62 @@ final class TitleScopeHooks {
                 }
             }
             rawItems.add(new ArtistShelfItem(entity, kind, false, "room"));
+            rawItemArtists.add(itemArtist);
         }
-        boolean singleArtistRoom = !mixedArtists && dominantArtist != null && artistSampleCount > 0;
-        List<ArtistShelfItem> items = new ArrayList<>(rawItems.size());
-        for (ArtistShelfItem raw : rawItems) {
-            boolean sameArtist = singleArtistRoom && !"ARTIST".equals(raw.kind);
-            items.add(new ArtistShelfItem(raw.entity, raw.kind, sameArtist, raw.shelfKey));
-        }
+        boolean singleArtistRoom = !session.isCrossArtistRoom
+                && !mixedArtists
+                && dominantArtist != null
+                && artistSampleCount > 0;
+        boolean singleArtistShelfPath = !session.isCrossArtistRoom && isArtistSingleShelfPath(session.roomPath);
         if (singleArtistRoom && isBlank(session.rawArtistName)) {
             session.rawArtistName = dominantArtist;
         }
-        String artistLang = singleArtistRoom
-                ? inferInitialArtistLang(handles, cfg, session, null, dominantArtist, Collections.emptyList(), items)
+        String effectiveRoomArtist = !session.isCrossArtistRoom
+                ? firstNonBlank(session.rawArtistName, singleArtistRoom ? dominantArtist : null, null)
                 : null;
+
+        List<ArtistShelfItem> preliminaryItems = new ArrayList<>(rawItems.size());
+        for (int i = 0; i < rawItems.size(); i++) {
+            ArtistShelfItem raw = rawItems.get(i);
+            boolean sameArtist = false;
+            if (!session.isCrossArtistRoom && !"ARTIST".equals(raw.kind)) {
+                if (singleArtistRoom) {
+                    sameArtist = true;
+                } else if (singleArtistShelfPath
+                        && isItemArtistMatchingRoomArtist(rawItemArtists.get(i), effectiveRoomArtist)) {
+                    sameArtist = true;
+                }
+            }
+            preliminaryItems.add(new ArtistShelfItem(raw.entity, raw.kind, sameArtist, raw.shelfKey));
+        }
+
+        String artistLang = null;
+        if (!session.isCrossArtistRoom && (singleArtistRoom || singleArtistShelfPath || !isBlank(session.roomArtistId))) {
+            artistLang = inferInitialArtistLang(
+                    handles, cfg, session, session.roomArtistId, effectiveRoomArtist,
+                    Collections.emptyList(), preliminaryItems);
+        }
         if (!isBlank(artistLang) && isBlank(session.resolvedArtistLang)) {
             session.resolvedArtistLang = artistLang;
+        }
+
+        // If artistLang is known on a single-artist shelf, also match items whose artist resolves to the same language
+        List<ArtistShelfItem> items = preliminaryItems;
+        if (singleArtistShelfPath && !isBlank(artistLang)) {
+            items = new ArrayList<>(preliminaryItems.size());
+            for (int i = 0; i < preliminaryItems.size(); i++) {
+                ArtistShelfItem it = preliminaryItems.get(i);
+                boolean sameArtist = it.sameArtist;
+                if (!sameArtist && !"ARTIST".equals(it.kind)) {
+                    String knownLang = handles.lookupKnownOriginalLanguage(null, rawItemArtists.get(i));
+                    if (!isBlank(knownLang) && artistLang.equalsIgnoreCase(knownLang.trim())) {
+                        sameArtist = true;
+                    }
+                }
+                items.add(sameArtist == it.sameArtist
+                        ? it
+                        : new ArtistShelfItem(it.entity, it.kind, sameArtist, it.shelfKey));
+            }
         }
         WeakReference<ArtistProfileSession> sessionRef = new WeakReference<>(session);
         processArtistShelfItemsBatch(handles, cfg, session, sessionRef, items, artistLang);
@@ -7351,9 +7574,12 @@ final class TitleScopeHooks {
             handles.schedule(songIdsToSchedule, handles.priorityActivePage, handles.modeOriginalFirst);
             albumTriggerCount.incrementAndGet();
         }
+        if (session.isPathRoom && preHitCount > 0) {
+            schedulePathRoomRefresh(session);
+        }
         if (triggeredCount > 0 || (preHitCount > 0 && session.summaryLogged.compareAndSet(false, true))) {
             context.log(
-                    "artistProfile(" + (session.isComposeProfile ? "compose" : "room/epoxy")
+                    "artistProfile(" + (session.isComposeProfile ? "compose" : (session.isPathRoom ? "pathRoom" : "epoxy"))
                             + "): artist=" + session.artistMediaId
                             + ", lang=" + artistLang
                             + ", items=" + items.size()
@@ -7390,15 +7616,26 @@ final class TitleScopeHooks {
         String rawTitle = raw != null ? raw[0] : null;
         String rawArtist = raw != null && raw.length > 1 ? raw[1] : null;
         String rawAlbum = raw != null && raw.length > 2 ? raw[2] : null;
+        String kind = session.entityKindById.get(mediaId);
+        if (kind == null) {
+            kind = "SONG";
+        }
+        String expectedLang = (!session.isCrossArtistRoom && !isBlank(session.resolvedArtistLang))
+                ? session.resolvedArtistLang
+                : null;
+        if (isConflictingAliasForContext(handles, mediaId, targetAlias, rawTitle, rawArtist, expectedLang)) {
+            if ("ALBUM".equals(kind)) {
+                evictPollutedAlbumForIds(handles, mediaId, Collections.emptyList(), targetAlias, rawTitle);
+            } else {
+                evictPollutedAliasForId(handles, mediaId, targetAlias, rawTitle, false);
+            }
+            return;
+        }
         if (!isAllowedForWesternGuard(targetAlias, rawTitle, rawArtist)) {
             return;
         }
         if (raw != null) {
             recordAliasInSearchIndex(mediaId, rawTitle, rawArtist, rawAlbum, targetAlias);
-        }
-        String kind = session.entityKindById.get(mediaId);
-        if (kind == null) {
-            kind = "SONG";
         }
         applyAliasToWeakEntityList(session.entitiesById.get(mediaId), targetAlias, kind);
 
@@ -7417,7 +7654,9 @@ final class TitleScopeHooks {
 
         // Propagate resolved original language to artist header and pending same-artist albums
         String resolvedLang = AmppReflect.getStringFieldFast(aliasLanguageField, targetAlias);
-        if (!isBlank(resolvedLang) && cfg.isLanguageAllowed(resolvedLang)
+        if (!session.isCrossArtistRoom
+                && !isBlank(resolvedLang)
+                && cfg.isLanguageAllowed(resolvedLang)
                 && (session.artistMediaId == null
                     || session.artistMediaId.equals(mediaId)
                     || session.artistMediaId.equals(primaryId)
@@ -7427,7 +7666,8 @@ final class TitleScopeHooks {
                 session.resolvedArtistLang = lang;
                 if (!isBlank(session.artistMediaId)) {
                     handles.rememberOriginalLanguageForArtist(session.artistMediaId, lang);
-                    if (!handles.hasOriginalMetadata(session.artistMediaId)
+                    if (session.isComposeProfile
+                            && !handles.hasOriginalMetadata(session.artistMediaId)
                             && session.artistHeaderTriggered.compareAndSet(false, true)) {
                         handles.resetOriginalResolutionState(session.artistMediaId);
                         handles.resolveOriginalEntityForInApp(
@@ -7467,6 +7707,243 @@ final class TitleScopeHooks {
                 && (session.artistMediaId.equals(mediaId) || session.artistMediaId.equals(primaryId))) {
             handles.refreshArtistComposeProfiles(session.artistMediaId);
         }
+        if (session.isPathRoom) {
+            schedulePathRoomRefresh(session);
+        }
+    }
+
+    private void schedulePathRoomRefresh(ArtistProfileSession session) {
+        if (session == null || !session.isPathRoom || session.ownerRef.get() == null) {
+            return;
+        }
+        session.roomRefreshRetryCount.set(0);
+        if (!session.roomRefreshPending.compareAndSet(false, true)) {
+            return;
+        }
+        getMainHandler().postDelayed(() -> {
+            try {
+                refreshPathRoomStateFlow(session);
+            } catch (Throwable err) {
+                session.roomRefreshPending.set(false);
+                context.log("pathRoom refresh error", err);
+            }
+        }, PATH_ROOM_REFRESH_DEBOUNCE_MS);
+    }
+
+    private void refreshPathRoomStateFlow(ArtistProfileSession session) {
+        session.roomRefreshPending.set(false);
+        if (session == null || !session.isPathRoom) {
+            return;
+        }
+        Object vm = session.ownerRef.get();
+        if (vm == null || pathRoomGetUiStateFlowMethod == null) {
+            return;
+        }
+        Object readonlyFlow = invokeSafe(pathRoomGetUiStateFlowMethod, vm);
+        if (readonlyFlow == null) {
+            return;
+        }
+        Object innerFlow = resolvePathRoomInnerMutableStateFlow(readonlyFlow);
+        if (innerFlow == null || pathRoomMutableFlowGetMethod == null || pathRoomMutableFlowSetMethod == null) {
+            return;
+        }
+        Object current = invokeSafe(pathRoomMutableFlowGetMethod, innerFlow);
+        Object nextState = rebuildPathRoomSuccessState(session, current);
+        if (nextState == null) {
+            // The room may still be in Loading state (a$b) while prepareEntities finishes emitting a$c.
+            if (session.roomRefreshRetryCount.incrementAndGet() <= MAX_PATH_ROOM_REFRESH_RETRIES
+                    && session.roomRefreshPending.compareAndSet(false, true)) {
+                getMainHandler().postDelayed(() -> {
+                    try {
+                        refreshPathRoomStateFlow(session);
+                    } catch (Throwable err) {
+                        session.roomRefreshPending.set(false);
+                        context.log("pathRoom refresh retry error", err);
+                    }
+                }, PATH_ROOM_REFRESH_RETRY_MS);
+            }
+            return;
+        }
+        session.roomRefreshRetryCount.set(0);
+        try {
+            pathRoomMutableFlowSetMethod.invoke(innerFlow, nextState);
+        } catch (Throwable err) {
+            context.log("pathRoom setValue error", err);
+        }
+    }
+
+    private Object resolvePathRoomInnerMutableStateFlow(Object readonlyFlow) {
+        Field cachedField = pathRoomInnerFlowField;
+        if (cachedField != null && pathRoomMutableFlowSetMethod != null && pathRoomMutableFlowGetMethod != null) {
+            Object inner = AmppReflect.getFieldFast(cachedField, readonlyFlow);
+            if (inner != null && pathRoomMutableFlowSetMethod.getDeclaringClass().isInstance(inner)) {
+                return inner;
+            }
+        }
+        return findPathRoomMutableStateFlowRecursive(readonlyFlow, 0);
+    }
+
+    private Object findPathRoomMutableStateFlowRecursive(Object candidate, int depth) {
+        if (candidate == null || depth > 2) {
+            return null;
+        }
+        Class<?> cls = candidate.getClass();
+        Method setVal = AmppReflect.findMethodInHierarchy(cls, "setValue", 1);
+        Method getVal = AmppReflect.findMethodInHierarchy(cls, "getValue", 0);
+        if (setVal != null && getVal != null && setVal.getReturnType() == void.class) {
+            pathRoomMutableFlowSetMethod = setVal;
+            pathRoomMutableFlowGetMethod = getVal;
+            return candidate;
+        }
+        Class<?> current = cls;
+        while (current != null && current != Object.class) {
+            for (Field f : current.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) {
+                    continue;
+                }
+                Object val = AmppReflect.getFieldFast(f, candidate);
+                if (val == null || val == candidate) {
+                    continue;
+                }
+                Object found = findPathRoomMutableStateFlowRecursive(val, depth + 1);
+                if (found != null) {
+                    if (depth == 0) {
+                        pathRoomInnerFlowField = f;
+                    }
+                    return found;
+                }
+            }
+            current = current.getSuperclass();
+        }
+        return null;
+    }
+
+    private Object rebuildPathRoomSuccessState(ArtistProfileSession session, Object currentState) {
+        if (currentState == null) {
+            return null;
+        }
+        Class<?> cls = currentState.getClass();
+        Constructor<?> ctor = pathRoomSuccessStateCtor;
+        Field[] fields = pathRoomSuccessStateFields;
+        if (ctor == null || fields == null || pathRoomSuccessStateCls != cls) {
+            Constructor<?> matchedCtor = null;
+            for (Constructor<?> c : cls.getDeclaredConstructors()) {
+                Class<?>[] p = c.getParameterTypes();
+                if (p.length == 6
+                        && p[0] == String.class
+                        && p[1] == String.class
+                        && p[2] == String.class
+                        && List.class.isAssignableFrom(p[3])
+                        && p[4] == String.class
+                        && p[5] == boolean.class) {
+                    matchedCtor = c;
+                    break;
+                }
+            }
+            if (matchedCtor == null) {
+                return null;
+            }
+            Field[] resolvedFields = resolvePathRoomSuccessFields(cls, matchedCtor.getParameterTypes());
+            if (resolvedFields == null) {
+                return null;
+            }
+            try {
+                matchedCtor.setAccessible(true);
+            } catch (Throwable ignored) {
+            }
+            pathRoomSuccessStateCls = cls;
+            pathRoomSuccessStateCtor = matchedCtor;
+            pathRoomSuccessStateFields = resolvedFields;
+            ctor = matchedCtor;
+            fields = resolvedFields;
+        }
+        int listIdx = pathRoomListFieldIndex;
+        Object oldListObj = AmppReflect.getFieldFast(fields[listIdx], currentState);
+        if (!(oldListObj instanceof List<?>)) {
+            return null;
+        }
+        List<?> oldList = (List<?>) oldListObj;
+        if (oldList.isEmpty()) {
+            return null;
+        }
+        // Avoid ArrayList.equals(VersionedSectionList) returning true on the first refresh.
+        if (!(oldListObj instanceof VersionedSectionList<?>)) {
+            try {
+                fields[listIdx].set(currentState, new VersionedSectionList<>(0L, new ArrayList<>(oldList)));
+            } catch (Throwable ignored) {
+            }
+        }
+        Object[] args = new Object[fields.length];
+        for (int i = 0; i < fields.length; i++) {
+            if (i == listIdx) {
+                args[i] = new VersionedSectionList<>(
+                        session.roomStateVersion.incrementAndGet(), new ArrayList<>(oldList));
+            } else {
+                args[i] = AmppReflect.getFieldFast(fields[i], currentState);
+            }
+        }
+        try {
+            return ctor.newInstance(args);
+        } catch (Throwable err) {
+            context.log("rebuildPathRoomSuccessState error", err);
+            return null;
+        }
+    }
+
+    private static Field[] resolvePathRoomSuccessFields(Class<?> cls, Class<?>[] paramTypes) {
+        String[] preferredNames = new String[]{"a", "b", "c", "d", "e", "f"};
+        Field[] result = new Field[paramTypes.length];
+        boolean allNamedFound = true;
+        for (int i = 0; i < paramTypes.length; i++) {
+            try {
+                Field f = cls.getDeclaredField(preferredNames[i]);
+                if (!Modifier.isStatic(f.getModifiers()) && paramTypes[i].isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    result[i] = f;
+                } else {
+                    allNamedFound = false;
+                    break;
+                }
+            } catch (Throwable ignored) {
+                allNamedFound = false;
+                break;
+            }
+        }
+        if (allNamedFound) {
+            return result;
+        }
+        List<Field> stringFields = new ArrayList<>();
+        Field listField = null;
+        Field boolField = null;
+        for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())) {
+                continue;
+            }
+            Class<?> t = f.getType();
+            if (t == String.class) {
+                stringFields.add(f);
+            } else if (List.class.isAssignableFrom(t) && listField == null) {
+                listField = f;
+            } else if (t == boolean.class && boolField == null) {
+                boolField = f;
+            }
+        }
+        if (stringFields.size() != 4 || listField == null || boolField == null) {
+            return null;
+        }
+        result[0] = stringFields.get(0);
+        result[1] = stringFields.get(1);
+        result[2] = stringFields.get(2);
+        result[3] = listField;
+        result[4] = stringFields.get(3);
+        result[5] = boolField;
+        for (Field f : result) {
+            try {
+                f.setAccessible(true);
+            } catch (Throwable ignored) {
+            }
+        }
+        return result;
     }
 
     private void applyAliasToWeakEntityList(List<WeakReference<Object>> refs, Object alias, String kind) {
