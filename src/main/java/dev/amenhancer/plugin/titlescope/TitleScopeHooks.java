@@ -140,6 +140,12 @@ final class TitleScopeHooks {
             "com.apple.android.music.room2.PathRoomViewModel";
     private static final String CLS_PATH_ROOM_FRAGMENT =
             "com.apple.android.music.room2.PathRoomFragment";
+    private static final String CLS_PAGINATED_PATH_ROOM_EPOXY_CONTROLLER =
+            "com.apple.android.music.room.epoxy.PaginatedPathRoomEpoxyController";
+    private static final String CLS_PATH_ROOM_EPOXY_CONTROLLER =
+            "com.apple.android.music.room.epoxy.PathRoomEpoxyController";
+    private static final String CLS_BASE_MEDIA_API_ROOM_EPOXY_CONTROLLER =
+            "com.apple.android.music.room.epoxy.BaseMediaApiRoomEpoxyController";
     private static final int MAX_ARTIST_PROFILE_ITEMS = 200;
     private static final int MAX_ARTIST_PROFILE_WALK_DEPTH = 4;
     private static final String CLS_TYPED5_EPOXY_CONTROLLER =
@@ -435,6 +441,16 @@ final class TitleScopeHooks {
             Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Object, Boolean> seenLockupEntities =
             Collections.synchronizedMap(new WeakHashMap<>());
+
+    // PaginatedPathRoomEpoxyController / PathRoomEpoxyController (room.epoxy) handles
+    private static final long EPOXY_ROOM_BATCH_DELAY_MS = 24L;
+    private static final long EPOXY_ROOM_REFRESH_DEBOUNCE_MS = 80L;
+    private volatile Field paginatedRoomViewModelField;
+    private volatile Method paginatedRoomVmGetPathMethod;
+    private volatile Method paginatedRoomRequestForcedBuildMethod;
+    private volatile Method legacyRoomGetViewModelMethod;
+    private volatile Method legacyRoomVmGetPathMethod;
+    private volatile Method legacyRoomRebuildModelsMethod;
 
     // Apple Music 7.1.0 library search reverse-lookup handles & state
     private volatile Method svSearchForPatternMethod;
@@ -1035,10 +1051,14 @@ final class TitleScopeHooks {
     }
 
     private boolean registerObserve(Method method, PluginObserver observer) {
+        return registerObserve(method, PluginHooks.PRIORITY_DEFAULT, observer);
+    }
+
+    private boolean registerObserve(Method method, int priority, PluginObserver observer) {
         if (method == null) {
             return false;
         }
-        PluginRegistration reg = context.getHooks().observe(method, PluginHooks.PRIORITY_DEFAULT, observer);
+        PluginRegistration reg = context.getHooks().observe(method, priority, observer);
         registrations.add(reg);
         return true;
     }
@@ -6529,6 +6549,50 @@ final class TitleScopeHooks {
         return roomLower.length() >= 2 && itemLower.contains(roomLower);
     }
 
+    static String findDominantArtist(List<String> artists) {
+        if (artists == null || artists.isEmpty()) {
+            return null;
+        }
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, String> canonical = new HashMap<>();
+        int total = 0;
+        for (String raw : artists) {
+            if (isBlank(raw)) {
+                continue;
+            }
+            String trimmed = raw.trim();
+            String key = trimmed.toLowerCase(Locale.ROOT);
+            total++;
+            Integer prev = counts.get(key);
+            counts.put(key, prev == null ? 1 : prev.intValue() + 1);
+            if (!canonical.containsKey(key)) {
+                canonical.put(key, trimmed);
+            }
+        }
+        if (total == 0) {
+            return null;
+        }
+        String topKey = null;
+        int topCount = 0;
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue().intValue() > topCount) {
+                topCount = e.getValue().intValue();
+                topKey = e.getKey();
+            }
+        }
+        if (topKey == null) {
+            return null;
+        }
+        String topArtist = canonical.get(topKey);
+        int matched = 0;
+        for (String raw : artists) {
+            if (!isBlank(raw) && isItemArtistMatchingRoomArtist(raw, topArtist)) {
+                matched++;
+            }
+        }
+        return matched * 100 >= total * 60 ? topArtist : null;
+    }
+
     private static final class ArtistShelfItem {
         final Object entity;
         final String kind;
@@ -6547,6 +6611,9 @@ final class TitleScopeHooks {
         final WeakReference<Object> ownerRef;
         final boolean isComposeProfile;
         final boolean isPathRoom;
+        final boolean isEpoxyRoom;
+        final boolean isPagedEpoxyRoom;
+        final AtomicBoolean roomPathInitialized = new AtomicBoolean(false);
         volatile String roomPath;
         volatile String roomArtistId;
         volatile boolean isCrossArtistRoom;
@@ -6564,16 +6631,33 @@ final class TitleScopeHooks {
         final AtomicLong roomStateVersion = new AtomicLong(0L);
         final AtomicBoolean roomRefreshPending = new AtomicBoolean(false);
         final AtomicInteger roomRefreshRetryCount = new AtomicInteger(0);
+        final Set<Object> pendingEpoxyEntities = Collections.newSetFromMap(new IdentityHashMap<>());
+        final Set<String> queuedEpoxyEntityIds = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean epoxyBatchPending = new AtomicBoolean(false);
+        final AtomicBoolean epoxyRefreshPending = new AtomicBoolean(false);
+        final Map<String, String> builtDisplaySigById = new ConcurrentHashMap<>();
         volatile int bridgeRetryCount = 0;
 
         ArtistProfileSession(Object owner, boolean isComposeProfile) {
-            this(owner, isComposeProfile, false);
+            this(owner, isComposeProfile, false, false, false);
         }
 
         ArtistProfileSession(Object owner, boolean isComposeProfile, boolean isPathRoom) {
+            this(owner, isComposeProfile, isPathRoom, false, false);
+        }
+
+        ArtistProfileSession(
+                Object owner,
+                boolean isComposeProfile,
+                boolean isPathRoom,
+                boolean isEpoxyRoom,
+                boolean isPagedEpoxyRoom
+        ) {
             this.ownerRef = new WeakReference<>(owner);
             this.isComposeProfile = isComposeProfile;
             this.isPathRoom = isPathRoom;
+            this.isEpoxyRoom = isEpoxyRoom;
+            this.isPagedEpoxyRoom = isPagedEpoxyRoom;
         }
     }
 
@@ -6789,6 +6873,9 @@ final class TitleScopeHooks {
 
         // 2b. Room2 / Artist Compose lockup factory fallback (registers ALBUM/ARTIST/SONG with true entity kind)
         installRoom2LockupHook(hostLoader);
+
+        // 2c. PaginatedPathRoomEpoxyController & PathRoomEpoxyController (artist shelf "See All" pages)
+        installEpoxyRoomHooks(hostLoader);
 
         // 3. Legacy Epoxy Artist page fallback (BaseProfileEpoxyController.buildModels)
         Class<?> epoxyCtrlCls = AmppReflect.loadClassOrNull(hostLoader, CLS_BASE_PROFILE_EPOXY_CONTROLLER);
@@ -7046,8 +7133,321 @@ final class TitleScopeHooks {
         }
     }
 
+    private void installEpoxyRoomHooks(ClassLoader hostLoader) {
+        // A. PaginatedPathRoomEpoxyController.buildItemModel(int, MediaEntity)
+        Class<?> pagedCtrlCls = AmppReflect.loadClassOrNull(hostLoader, CLS_PAGINATED_PATH_ROOM_EPOXY_CONTROLLER);
+        if (pagedCtrlCls != null) {
+            paginatedRoomViewModelField = AmppReflect.findFieldInHierarchy(pagedCtrlCls, "viewModel");
+            if (paginatedRoomViewModelField != null) {
+                paginatedRoomVmGetPathMethod =
+                        AmppReflect.findMethodInHierarchy(paginatedRoomViewModelField.getType(), "getPath", 0);
+            }
+            paginatedRoomRequestForcedBuildMethod =
+                    AmppReflect.findMethodInHierarchy(pagedCtrlCls, "requestForcedModelBuild", 0);
+
+            Method buildItemMethod = null;
+            for (Method m : pagedCtrlCls.getDeclaredMethods()) {
+                if (!"buildItemModel".equals(m.getName()) || m.isBridge() || m.isSynthetic()) {
+                    continue;
+                }
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 2
+                        && p[0] == int.class
+                        && (mediaEntityCls == null || mediaEntityCls.isAssignableFrom(p[1]))) {
+                    buildItemMethod = m;
+                    break;
+                }
+            }
+            if (buildItemMethod != null && registerObserve(buildItemMethod, PluginHooks.PRIORITY_HIGH, new PluginObserver() {
+                @Override
+                public void before(PluginObservation call) {
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (!cfg.optimizeAlbumPage) {
+                            return;
+                        }
+                        Object controller = call.getReceiver();
+                        Object[] args = call.getArguments();
+                        if (controller == null || args == null || args.length < 2 || args[1] == null) {
+                            return;
+                        }
+                        ArtistProfileSession session =
+                                getOrCreateArtistProfileSession(controller, false, false, true, true);
+                        initEpoxyRoomSessionPathIfNeeded(session, controller, true);
+                        BridgeHandles handles = bridgeHandles;
+                        if (handles == null) {
+                            return;
+                        }
+                        handleEpoxyRoomEntityBefore(handles, cfg, session, args[1]);
+                    } catch (Throwable err) {
+                        context.log("paginatedRoom buildItemModel before error", err);
+                    }
+                }
+            })) {
+                artistProfileHookCount++;
+                context.log(
+                        "epoxyRoom(paged) hook installed: vmField=" + (paginatedRoomViewModelField != null)
+                                + ", getPath=" + (paginatedRoomVmGetPathMethod != null)
+                                + ", forcedBuild=" + (paginatedRoomRequestForcedBuildMethod != null),
+                        null
+                );
+            }
+        }
+
+        // B. PathRoomEpoxyController.buildModels(MediaEntity[], Map)
+        Class<?> pathCtrlCls = AmppReflect.loadClassOrNull(hostLoader, CLS_PATH_ROOM_EPOXY_CONTROLLER);
+        if (pathCtrlCls != null) {
+            legacyRoomGetViewModelMethod = AmppReflect.findMethodInHierarchy(pathCtrlCls, "getMViewModel", 0);
+            legacyRoomRebuildModelsMethod = AmppReflect.findMethodInHierarchy(pathCtrlCls, "rebuildModels", 0);
+            Method buildModelsMethod = null;
+            for (Method m : pathCtrlCls.getDeclaredMethods()) {
+                if (!"buildModels".equals(m.getName()) || m.isBridge() || m.isSynthetic()) {
+                    continue;
+                }
+                Class<?>[] p = m.getParameterTypes();
+                if (p.length == 2 && p[0].isArray()) {
+                    buildModelsMethod = m;
+                    break;
+                }
+            }
+            if (buildModelsMethod != null && registerObserve(buildModelsMethod, PluginHooks.PRIORITY_HIGH, new PluginObserver() {
+                @Override
+                public void before(PluginObservation call) {
+                    try {
+                        ScopeConfig cfg = configRef.get();
+                        if (!cfg.optimizeAlbumPage) {
+                            return;
+                        }
+                        Object controller = call.getReceiver();
+                        Object[] args = call.getArguments();
+                        if (controller == null || args == null || args.length < 1 || !(args[0] instanceof Object[])) {
+                            return;
+                        }
+                        Object[] entities = (Object[]) args[0];
+                        if (entities.length == 0) {
+                            return;
+                        }
+                        ArtistProfileSession session =
+                                getOrCreateArtistProfileSession(controller, false, false, true, false);
+                        initEpoxyRoomSessionPathIfNeeded(session, controller, false);
+                        BridgeHandles handles = bridgeHandles;
+                        if (handles == null) {
+                            return;
+                        }
+                        int count = 0;
+                        for (Object entity : entities) {
+                            if (entity != null) {
+                                handleEpoxyRoomEntityBefore(handles, cfg, session, entity);
+                                count++;
+                                if (count >= MAX_ARTIST_PROFILE_ITEMS) {
+                                    break;
+                                }
+                            }
+                        }
+                    } catch (Throwable err) {
+                        context.log("pathRoomEpoxy buildModels before error", err);
+                    }
+                }
+            })) {
+                artistProfileHookCount++;
+                context.log(
+                        "epoxyRoom(legacy) hook installed: getVm=" + (legacyRoomGetViewModelMethod != null)
+                                + ", rebuild=" + (legacyRoomRebuildModelsMethod != null),
+                        null
+                );
+            }
+        }
+    }
+
+    private void initEpoxyRoomSessionPathIfNeeded(
+            ArtistProfileSession session,
+            Object controller,
+            boolean isPaged
+    ) {
+        if (session == null || controller == null || !session.roomPathInitialized.compareAndSet(false, true)) {
+            return;
+        }
+        String path = null;
+        if (isPaged) {
+            Object vm = paginatedRoomViewModelField != null
+                    ? AmppReflect.getFieldFast(paginatedRoomViewModelField, controller)
+                    : null;
+            if (vm != null && paginatedRoomVmGetPathMethod != null) {
+                path = invokeString(paginatedRoomVmGetPathMethod, vm);
+            }
+        } else if (legacyRoomGetViewModelMethod != null) {
+            Object vm = invokeSafe(legacyRoomGetViewModelMethod, controller);
+            if (vm != null) {
+                Method getPath = legacyRoomVmGetPathMethod;
+                if (getPath == null || !getPath.getDeclaringClass().isInstance(vm)) {
+                    getPath = AmppReflect.findMethodInHierarchy(vm.getClass(), "getPath", 0);
+                    if (getPath != null) {
+                        legacyRoomVmGetPathMethod = getPath;
+                    }
+                }
+                if (getPath != null) {
+                    path = invokeString(getPath, vm);
+                }
+            }
+        }
+        if (!isBlank(path)) {
+            String trimmed = path.trim();
+            session.roomPath = trimmed;
+            session.isCrossArtistRoom = isArtistProfileCrossArtistShelf(trimmed);
+            String roomArtistId = extractArtistIdFromPath(trimmed);
+            if (!isBlank(roomArtistId) && !session.isCrossArtistRoom) {
+                session.roomArtistId = roomArtistId;
+                session.artistMediaId = roomArtistId;
+                WeakReference<ArtistProfileSession> artistRef =
+                        artistProfileSessionByMediaId.get(roomArtistId);
+                ArtistProfileSession artistSession = artistRef != null ? artistRef.get() : null;
+                if (artistSession != null) {
+                    ScopeConfig cfg = configRef.get();
+                    if (isBlank(session.rawArtistName) && !isBlank(artistSession.rawArtistName)) {
+                        session.rawArtistName = artistSession.rawArtistName;
+                    }
+                    if (isBlank(session.resolvedArtistLang)
+                            && !isBlank(artistSession.resolvedArtistLang)
+                            && cfg.isLanguageAllowed(artistSession.resolvedArtistLang)) {
+                        session.resolvedArtistLang = artistSession.resolvedArtistLang;
+                    }
+                }
+            }
+        }
+        context.log(
+                "epoxyRoom(" + (isPaged ? "paged" : "legacy") + ") init: artist=" + session.roomArtistId
+                        + ", lang=" + session.resolvedArtistLang
+                        + ", cross=" + session.isCrossArtistRoom
+                        + ", path=" + session.roomPath,
+                null
+        );
+    }
+
+    private void handleEpoxyRoomEntityBefore(
+            BridgeHandles handles,
+            ScopeConfig cfg,
+            ArtistProfileSession session,
+            Object entity
+    ) {
+        if (entity == null) {
+            return;
+        }
+        String kind = classifyLibraryRecentEntityKind(invokeString(mediaEntityGetTypeMethod, entity));
+        if (kind == null) {
+            return;
+        }
+        Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+        if (attrs == null) {
+            return;
+        }
+        String mediaId = resolveEntityMediaId(handles, entity);
+        if (mediaId == null) {
+            return;
+        }
+        // Register true kind (ALBUM/SONG/ARTIST) BEFORE mutating attributes so AM++ records the raw snapshot
+        // and never falls back to treating ALBUM entities as SONG.
+        registerArtistEntityWithAmpp(handles, mediaId, entity, attrs, kind);
+        handles.markCatalogContent(mediaId);
+        preApplyRoomEntitiesSync(handles, cfg, session, Collections.singletonList(entity));
+        String builtSig = readEntityDisplaySignature(attrs);
+        if (builtSig != null) {
+            session.builtDisplaySigById.put(mediaId, builtSig);
+        }
+        if (session.queuedEpoxyEntityIds.add(mediaId)) {
+            synchronized (session.pendingEpoxyEntities) {
+                session.pendingEpoxyEntities.add(entity);
+            }
+            scheduleEpoxyRoomBatchDrain(session);
+        }
+    }
+
+    private void scheduleEpoxyRoomBatchDrain(ArtistProfileSession session) {
+        if (session == null || !session.isEpoxyRoom || session.ownerRef.get() == null) {
+            return;
+        }
+        if (!session.epoxyBatchPending.compareAndSet(false, true)) {
+            return;
+        }
+        getMainHandler().postDelayed(() -> {
+            session.epoxyBatchPending.set(false);
+            try {
+                List<Object> batch;
+                synchronized (session.pendingEpoxyEntities) {
+                    if (session.pendingEpoxyEntities.isEmpty()) {
+                        return;
+                    }
+                    batch = new ArrayList<>(session.pendingEpoxyEntities);
+                    session.pendingEpoxyEntities.clear();
+                }
+                processPathRoomEntitiesAsync(session, batch);
+            } catch (Throwable err) {
+                context.log("epoxyRoom batch process error", err);
+            }
+        }, EPOXY_ROOM_BATCH_DELAY_MS);
+    }
+
+    private String readEntityDisplaySignature(Object attrs) {
+        if (attrs == null) {
+            return null;
+        }
+        String name = attributesGetNameMethod != null ? invokeString(attributesGetNameMethod, attrs) : null;
+        String artist = attributesGetArtistNameMethod != null ? invokeString(attributesGetArtistNameMethod, attrs) : null;
+        String album = attributesGetAlbumNameMethod != null ? invokeString(attributesGetAlbumNameMethod, attrs) : null;
+        return (name != null ? name : "") + "\u0000" + (artist != null ? artist : "") + "\u0000" + (album != null ? album : "");
+    }
+
+    private String readFirstWeakEntityDisplaySignature(List<WeakReference<Object>> refs) {
+        if (refs == null) {
+            return null;
+        }
+        synchronized (refs) {
+            for (WeakReference<Object> ref : refs) {
+                Object entity = ref != null ? ref.get() : null;
+                if (entity == null) {
+                    continue;
+                }
+                Object attrs = invokeSafe(mediaEntityGetAttributesMethod, entity);
+                if (attrs != null) {
+                    return readEntityDisplaySignature(attrs);
+                }
+            }
+        }
+        return null;
+    }
+
+    private void scheduleEpoxyRoomRefresh(ArtistProfileSession session) {
+        if (session == null || !session.isEpoxyRoom || session.ownerRef.get() == null) {
+            return;
+        }
+        if (!session.epoxyRefreshPending.compareAndSet(false, true)) {
+            return;
+        }
+        getMainHandler().postDelayed(() -> {
+            session.epoxyRefreshPending.set(false);
+            try {
+                refreshEpoxyRoomController(session);
+            } catch (Throwable err) {
+                context.log("epoxyRoom refresh error", err);
+            }
+        }, EPOXY_ROOM_REFRESH_DEBOUNCE_MS);
+    }
+
+    private void refreshEpoxyRoomController(ArtistProfileSession session) {
+        Object controller = session.ownerRef.get();
+        if (controller == null) {
+            return;
+        }
+        if (session.isPagedEpoxyRoom) {
+            if (paginatedRoomRequestForcedBuildMethod != null) {
+                invokeSafe(paginatedRoomRequestForcedBuildMethod, controller);
+            }
+        } else if (legacyRoomRebuildModelsMethod != null) {
+            invokeSafe(legacyRoomRebuildModelsMethod, controller);
+        }
+    }
+
     private ArtistProfileSession getOrCreateArtistProfileSession(Object owner, boolean isComposeProfile) {
-        return getOrCreateArtistProfileSession(owner, isComposeProfile, false);
+        return getOrCreateArtistProfileSession(owner, isComposeProfile, false, false, false);
     }
 
     private ArtistProfileSession getOrCreateArtistProfileSession(
@@ -7055,12 +7455,23 @@ final class TitleScopeHooks {
             boolean isComposeProfile,
             boolean isPathRoom
     ) {
+        return getOrCreateArtistProfileSession(owner, isComposeProfile, isPathRoom, false, false);
+    }
+
+    private ArtistProfileSession getOrCreateArtistProfileSession(
+            Object owner,
+            boolean isComposeProfile,
+            boolean isPathRoom,
+            boolean isEpoxyRoom,
+            boolean isPagedEpoxyRoom
+    ) {
         synchronized (artistProfileSessionsByOwner) {
             ArtistProfileSession existing = artistProfileSessionsByOwner.get(owner);
             if (existing != null) {
                 return existing;
             }
-            ArtistProfileSession created = new ArtistProfileSession(owner, isComposeProfile, isPathRoom);
+            ArtistProfileSession created = new ArtistProfileSession(
+                    owner, isComposeProfile, isPathRoom, isEpoxyRoom, isPagedEpoxyRoom);
             artistProfileSessionsByOwner.put(owner, created);
             return created;
         }
@@ -7476,10 +7887,7 @@ final class TitleScopeHooks {
         }
         session.bridgeRetryCount = 0;
 
-        // Detect whether all items in this "See All" room share one dominant artist
-        String dominantArtist = null;
-        int artistSampleCount = 0;
-        boolean mixedArtists = false;
+        // Detect whether items in this "See All" room share one dominant artist (tolerating collabs)
         List<ArtistShelfItem> rawItems = new ArrayList<>();
         List<String> rawItemArtists = new ArrayList<>();
         for (Object entity : entities) {
@@ -7497,26 +7905,34 @@ final class TitleScopeHooks {
                 itemArtist = firstNonBlank(snap != null ? snap[1] : null,
                         attrs != null ? invokeString(attributesGetArtistNameMethod, attrs) : null,
                         null);
-                if (!isBlank(itemArtist)) {
-                    String trimmed = itemArtist.trim();
-                    artistSampleCount++;
-                    if (dominantArtist == null) {
-                        dominantArtist = trimmed;
-                    } else if (!dominantArtist.equalsIgnoreCase(trimmed)) {
-                        mixedArtists = true;
-                    }
-                }
             }
             rawItems.add(new ArtistShelfItem(entity, kind, false, "room"));
             rawItemArtists.add(itemArtist);
         }
-        boolean singleArtistRoom = !session.isCrossArtistRoom
-                && !mixedArtists
-                && dominantArtist != null
-                && artistSampleCount > 0;
+        String dominantArtist = !session.isCrossArtistRoom ? findDominantArtist(rawItemArtists) : null;
+        boolean singleArtistRoom = !session.isCrossArtistRoom && dominantArtist != null;
         boolean singleArtistShelfPath = !session.isCrossArtistRoom && isArtistSingleShelfPath(session.roomPath);
         if (singleArtistRoom && isBlank(session.rawArtistName)) {
             session.rawArtistName = dominantArtist;
+        }
+        // If roomArtistId wasn't in the URL path, safely inherit from the latest visited ArtistProfileSession
+        // when the room's dominant artist matches that profile's artist name.
+        if (!session.isCrossArtistRoom && isBlank(session.roomArtistId) && singleArtistRoom) {
+            WeakReference<ArtistProfileSession> latestRef = latestArtistProfileSessionRef;
+            ArtistProfileSession latest = latestRef != null ? latestRef.get() : null;
+            if (latest != null
+                    && !latest.isCrossArtistRoom
+                    && !isBlank(latest.artistMediaId)
+                    && (isItemArtistMatchingRoomArtist(dominantArtist, latest.rawArtistName)
+                        || isItemArtistMatchingRoomArtist(latest.rawArtistName, dominantArtist))) {
+                session.roomArtistId = latest.artistMediaId;
+                session.artistMediaId = latest.artistMediaId;
+                if (isBlank(session.resolvedArtistLang)
+                        && !isBlank(latest.resolvedArtistLang)
+                        && cfg.isLanguageAllowed(latest.resolvedArtistLang)) {
+                    session.resolvedArtistLang = latest.resolvedArtistLang;
+                }
+            }
         }
         String effectiveRoomArtist = !session.isCrossArtistRoom
                 ? firstNonBlank(session.rawArtistName, singleArtistRoom ? dominantArtist : null, null)
@@ -7527,10 +7943,13 @@ final class TitleScopeHooks {
             ArtistShelfItem raw = rawItems.get(i);
             boolean sameArtist = false;
             if (!session.isCrossArtistRoom && !"ARTIST".equals(raw.kind)) {
-                if (singleArtistRoom) {
+                if (singleArtistRoom
+                        && (isBlank(rawItemArtists.get(i))
+                            || isItemArtistMatchingRoomArtist(rawItemArtists.get(i), effectiveRoomArtist))) {
                     sameArtist = true;
                 } else if (singleArtistShelfPath
-                        && isItemArtistMatchingRoomArtist(rawItemArtists.get(i), effectiveRoomArtist)) {
+                        && (isBlank(rawItemArtists.get(i))
+                            || isItemArtistMatchingRoomArtist(rawItemArtists.get(i), effectiveRoomArtist))) {
                     sameArtist = true;
                 }
             }
@@ -7547,9 +7966,9 @@ final class TitleScopeHooks {
             session.resolvedArtistLang = artistLang;
         }
 
-        // If artistLang is known on a single-artist shelf, also match items whose artist resolves to the same language
+        // If artistLang is known on a single-artist room/shelf, also match items whose artist resolves to the same language
         List<ArtistShelfItem> items = preliminaryItems;
-        if (singleArtistShelfPath && !isBlank(artistLang)) {
+        if ((singleArtistRoom || singleArtistShelfPath) && !isBlank(artistLang)) {
             items = new ArrayList<>(preliminaryItems.size());
             for (int i = 0; i < preliminaryItems.size(); i++) {
                 ArtistShelfItem it = preliminaryItems.get(i);
@@ -7630,6 +8049,7 @@ final class TitleScopeHooks {
         List<String> songIdsToSchedule = new ArrayList<>();
         int preHitCount = 0;
         int triggeredCount = 0;
+        boolean epoxyNeedsRefresh = false;
 
         for (ArtistShelfItem item : items) {
             Object entity = item.entity;
@@ -7701,6 +8121,13 @@ final class TitleScopeHooks {
                 recordAliasInSearchIndex(mediaId, rawTitle, rawArtist, rawAlbum, alias);
                 handles.applyAliasToEntityRefs(mediaId, alias);
                 applyAliasToRecentEntity(entity, alias, kind);
+                if (session.isEpoxyRoom) {
+                    String curSig = readEntityDisplaySignature(attrs);
+                    String builtSig = session.builtDisplaySigById.get(mediaId);
+                    if (curSig != null && !curSig.equals(builtSig)) {
+                        epoxyNeedsRefresh = true;
+                    }
+                }
             }
 
             if (!handles.hasOriginalMetadata(mediaId) && session.triggeredResolveIds.add(mediaId)) {
@@ -7818,9 +8245,15 @@ final class TitleScopeHooks {
         if (session.isPathRoom && preHitCount > 0) {
             schedulePathRoomRefresh(session);
         }
+        if (session.isEpoxyRoom && epoxyNeedsRefresh) {
+            scheduleEpoxyRoomRefresh(session);
+        }
         if (triggeredCount > 0 || (preHitCount > 0 && session.summaryLogged.compareAndSet(false, true))) {
+            String modeLabel = session.isComposeProfile
+                    ? "compose"
+                    : (session.isPathRoom ? "pathRoom" : (session.isEpoxyRoom ? "epoxyRoom" : "epoxy"));
             context.log(
-                    "artistProfile(" + (session.isComposeProfile ? "compose" : (session.isPathRoom ? "pathRoom" : "epoxy"))
+                    "artistProfile(" + modeLabel
                             + "): artist=" + session.artistMediaId
                             + ", lang=" + artistLang
                             + ", items=" + items.size()
@@ -7901,7 +8334,8 @@ final class TitleScopeHooks {
                 && (session.artistMediaId == null
                     || session.artistMediaId.equals(mediaId)
                     || session.artistMediaId.equals(primaryId)
-                    || "SONG".equals(kind))) {
+                    || "SONG".equals(kind)
+                    || ((session.isPathRoom || session.isEpoxyRoom) && "ALBUM".equals(kind)))) {
             String lang = resolvedLang.trim();
             if (isBlank(session.resolvedArtistLang)) {
                 session.resolvedArtistLang = lang;
@@ -7950,6 +8384,14 @@ final class TitleScopeHooks {
         }
         if (session.isPathRoom) {
             schedulePathRoomRefresh(session);
+        }
+        if (session.isEpoxyRoom) {
+            String sigKey = primaryId != null ? primaryId : mediaId;
+            String curSig = readFirstWeakEntityDisplaySignature(session.entitiesById.get(sigKey));
+            String builtSig = session.builtDisplaySigById.get(sigKey);
+            if (curSig != null && !curSig.equals(builtSig)) {
+                scheduleEpoxyRoomRefresh(session);
+            }
         }
     }
 
