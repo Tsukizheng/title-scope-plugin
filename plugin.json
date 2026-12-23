@@ -4,8 +4,8 @@
   "id": "dev.amenhancer.plugin.titlescope",
   "name": "原地区标题增强",
   "author": "AM++ Custom",
-  "versionName": "1.4.3",
-  "versionCode": 20,
+  "versionName": "1.4.4",
+  "versionCode": 21,
   "entryClass": "dev.amenhancer.plugin.titlescope.TitleScopePlugin",
   "minAndroidApi": 26,
   "description": "自定义“歌曲名显示修正”原地区模式的语言白名单（默认保留日语罗马音转原日语、支持还原日语中文译名及将欧美中文译名还原为英文原名 en-US，跳过韩语/其他语言），支持仅修正罗马音/拉丁标题、过滤旧缓存、资料库反查搜索，适配专辑页曲目与底部“更多作品/你可能也喜欢”区块、艺人页与“查看全部”页面自动修正、资料库主页与“最近添加”页面自动修正，以及资料库-艺人页按修正后艺人名重新排序与首字母分组。已升级 AM++ SDK v2，适配 AM++ v1.7.5 (Apple Music 7.1.0-1635 嵌入版)。"
