@@ -470,6 +470,55 @@ public final class ScopeConfig {
         return !isEnglishLanguage(knownNonEnglishLanguage);
     }
 
+    /**
+     * Accepts {@code ja-JP} song aliases where the localized artist is pure Latin (e.g.
+     * {@code "ZUTOMAYO"}), the candidate artist contains Japanese Kana/Han (e.g.
+     * {@code "ずっと真夜中でいいのに。"}), and the song title matches after ignoring case and
+     * punctuation (e.g. {@code "Milabo"} -> {@code "MILABO"}, {@code "Dear. Mr\"F\""} ->
+     * {@code "Dear Mr「F」"}).
+     */
+    public static boolean isConfidentJapaneseArtistRestoreAlias(
+            String aliasTitle,
+            String aliasArtist,
+            String localizedTitle,
+            String localizedArtist
+    ) {
+        if (aliasArtist == null || localizedArtist == null || aliasTitle == null || localizedTitle == null) {
+            return false;
+        }
+        if (containsHangul(aliasArtist) || containsHangul(aliasTitle)) {
+            return false;
+        }
+        if (containsCjkKanaOrHangul(localizedArtist) || !containsLatinLetter(localizedArtist)) {
+            return false;
+        }
+        if (!containsKana(aliasArtist) && !containsHan(aliasArtist)) {
+            return false;
+        }
+        String normAlias = normalizeAsciiAlphaNum(aliasTitle);
+        String normLoc = normalizeAsciiAlphaNum(localizedTitle);
+        if (normAlias.isEmpty() || normLoc.isEmpty()) {
+            return false;
+        }
+        return normAlias.equals(normLoc);
+    }
+
+    private static String normalizeAsciiAlphaNum(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+            } else if (c >= 'A' && c <= 'Z') {
+                sb.append((char) (c + ('a' - 'A')));
+            }
+        }
+        return sb.toString();
+    }
+
     public static boolean isConfidentEnglishSongAlias(
             String aliasTitle,
             String aliasArtist,
